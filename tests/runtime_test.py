@@ -12,12 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 from fastmcp import Client, FastMCP
+import requests
 
 from colab_mcp import runtime
 
@@ -41,6 +47,21 @@ class TestRuntimeClient:
             "variant": "VARIANT_GPU",
             "accelerator": "T4",
             "shape": "SHAPE_HIGHMEM",
+        }
+        assert runtime._normalize_runtime_spec("V5E1", "VARIANT_GPU", "SHAPE_STANDARD") == {
+            "variant": "VARIANT_TPU",
+            "accelerator": "V5E1",
+            "shape": "SHAPE_STANDARD",
+        }
+        assert runtime._normalize_runtime_spec("V6E1", "VARIANT_GPU", "standard") == {
+            "variant": "VARIANT_TPU",
+            "accelerator": "V6E1",
+            "shape": "SHAPE_STANDARD",
+        }
+        assert runtime._normalize_runtime_spec("V100", "VARIANT_GPU", "standard") == {
+            "variant": "VARIANT_GPU",
+            "accelerator": "V100",
+            "shape": "SHAPE_STANDARD",
         }
 
     def test_calls_official_mcp_sse_and_redacts_tokens(self):
@@ -163,3 +184,167 @@ class TestRuntimeClient:
             del_name, del_args = fake_api.call_tool.call_args_list[1].args
             assert del_name == "delete_runtime"
             assert del_args == {"name": "runtimes/rt-99", "allowMissing": True}
+
+    def test_concurrent_call_tool_initializes_once(self):
+        fake_session = Mock()
+        probe_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        init_count = 0
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            nonlocal in_flight, max_in_flight, init_count
+            del url, headers, timeout
+            with probe_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                method = json["method"]
+                if method == "initialize":
+                    time.sleep(0.05)
+                    with probe_lock:
+                        init_count += 1
+                    return _FakeHttpResponse(
+                        200,
+                        '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-06-18"}}',
+                        headers={"Mcp-Session-Id": "sess-concurrent"},
+                    )
+                if method == "notifications/initialized":
+                    return _FakeHttpResponse(202, "")
+                if method == "tools/call":
+                    tool_name = json["params"]["name"]
+                    payload = {
+                        "jsonrpc": "2.0",
+                        "id": json["id"],
+                        "result": {
+                            "structuredContent": {"tool": tool_name},
+                            "content": [{"type": "text", "text": tool_name}],
+                        },
+                    }
+                    return _FakeHttpResponse(200, globals()["json"].dumps(payload))
+                raise AssertionError(method)
+            finally:
+                with probe_lock:
+                    in_flight -= 1
+
+        fake_session.post = Mock(side_effect=fake_post)
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [
+                    pool.submit(api.call_tool, "get_subscription", {}),
+                    pool.submit(api.call_tool, "list_runtime_specs", {}),
+                    pool.submit(api.call_tool, "list_runtimes", {}),
+                ]
+                results = [f.result(timeout=5) for f in futures]
+
+        assert init_count == 1
+        assert max_in_flight == 1
+        assert [r["data"]["tool"] for r in results] == [
+            "get_subscription",
+            "list_runtime_specs",
+            "list_runtimes",
+        ]
+
+    def test_network_error_maps_to_structured_colab_api_error(self):
+        fake_session = Mock()
+        fake_session.post = Mock(side_effect=requests.Timeout("timed out"))
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            api._session_id = "stale-sess"
+            with pytest.raises(runtime.ColabApiError) as exc_info:
+                api.call_tool("list_runtimes", {})
+
+        assert exc_info.value.error_code == "NETWORK_ERROR"
+        assert api._session_id is None
+
+    def test_stateless_endpoint_initializes_once(self):
+        fake_session = Mock()
+        init_count = 0
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            nonlocal init_count
+            del url, headers, timeout
+            method = json["method"]
+            if method == "initialize":
+                init_count += 1
+                return _FakeHttpResponse(
+                    200,
+                    '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-06-18"}}',
+                )
+            if method == "notifications/initialized":
+                return _FakeHttpResponse(202, "")
+            if method == "tools/call":
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {
+                        "structuredContent": {"tool": json["params"]["name"]},
+                        "content": [{"type": "text", "text": json["params"]["name"]}],
+                    },
+                }
+                return _FakeHttpResponse(200, globals()["json"].dumps(payload))
+            raise AssertionError(method)
+
+        fake_session.post = Mock(side_effect=fake_post)
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            r1 = api.call_tool("get_subscription", {})
+            r2 = api.call_tool("list_runtimes", {})
+
+        assert r1["data"]["tool"] == "get_subscription"
+        assert r2["data"]["tool"] == "list_runtimes"
+        assert init_count == 1
+        assert api._initialized is True
+
+    def test_get_token_skips_gcloud_subprocess_when_quota_project_set(self):
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id=None, refresh=Mock()
+        )
+        sentinel = Mock(side_effect=AssertionError("should not spawn gcloud"))
+
+        def fake_default(quota_project_id=None):
+            assert quota_project_id == "proj-env"
+            proj = runtime.google_cloud_sdk.get_project_id()
+            return fake_creds, proj
+
+        with (
+            patch.object(runtime.google_cloud_sdk, "get_project_id", sentinel),
+            patch("colab_mcp.runtime.google.auth.default", side_effect=fake_default),
+        ):
+            api = runtime.ColabApiClient(quota_project="proj-env", session=Mock())
+            token, project = api._get_token_and_project()
+            assert runtime.google_cloud_sdk.get_project_id is sentinel
+
+        assert token == "adc-secret"
+        assert project == "proj-env"
+        assert sentinel.call_count == 0
+
+    def test_safe_gcloud_subprocess_passes_devnull_stdin_and_timeout(self):
+        with patch(
+            "colab_mcp.runtime.subprocess.check_output", return_value=b"proj-1\n"
+        ) as check_out:
+            out = runtime._safe_gcloud_subprocess(
+                ("gcloud.cmd", "config", "get-value", "project")
+            )
+        assert out == b"proj-1\n"
+        call_kwargs = check_out.call_args.kwargs
+        assert call_kwargs["stdin"] is subprocess.DEVNULL
+        assert call_kwargs["stderr"] is subprocess.DEVNULL
+        assert call_kwargs["timeout"] == 5
+        if os.name == "nt":
+            assert call_kwargs["creationflags"] == getattr(
+                subprocess, "CREATE_NO_WINDOW", 0
+            )

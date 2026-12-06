@@ -56,6 +56,11 @@ interface JobInfo {
 
 interface CloudRuntimeSpec {
   eligible?: boolean;
+  key?: {
+    variant?: string;
+    accelerator?: string;
+    shape?: string;
+  };
   runtimeSpec?: {
     variant?: string;
     accelerator?: string;
@@ -83,6 +88,7 @@ let notebookUrlInput = '';
 let selectedAccelerator = 'T4';
 let cloudRuntimes: CloudRuntime[] = [];
 let cloudSpecs: CloudRuntimeSpec[] = [];
+let cloudSubscriptionTier: string | null = null;
 let cloudAuthRemediation: string | null = null;
 let jobsList: JobInfo[] = [];
 let selectedJobLog: { name: string; status: string; exit_code?: number | null; tail: string } | null = null;
@@ -345,7 +351,15 @@ function render(): void {
   const cloudCard = el('section', 'card');
   const cloudHeader = el('div', 'section-header');
   cloudHeader.appendChild(el('h2', 'section-title', '云端 GPU / Runtime 管理 (官方 API)'));
-  cloudHeader.appendChild(el('span', 'muted', 'colaboratory.googleapis.com'));
+  cloudHeader.appendChild(
+    el(
+      'span',
+      'muted',
+      cloudSubscriptionTier
+        ? `colaboratory.googleapis.com · ${cloudSubscriptionTier}`
+        : 'colaboratory.googleapis.com',
+    ),
+  );
   cloudCard.appendChild(cloudHeader);
 
   const cloudControls = el('div', 'input-row');
@@ -354,7 +368,10 @@ function render(): void {
   for (const [val, label] of [
     ['T4', 'GPU: T4'],
     ['L4', 'GPU: L4'],
+    ['G4', 'GPU: G4'],
     ['A100', 'GPU: A100'],
+    ['V5E1', 'TPU: v5e-1'],
+    ['V6E1', 'TPU: v6e-1'],
     ['NONE', 'CPU (NONE)'],
   ]) {
     const opt = el('option', undefined, label);
@@ -415,9 +432,16 @@ function render(): void {
   if (cloudSpecs.length > 0) {
     const specsChips = el('div', 'tools-chips');
     for (const s of cloudSpecs) {
-      const rs = s.runtimeSpec;
+      const rs = s.runtimeSpec ?? s.key;
       if (!rs) continue;
-      const text = `${rs.accelerator ?? rs.variant ?? '?'}(${s.eligible ? '可用' : '不可用'})`;
+      const base =
+        rs.accelerator && rs.accelerator !== 'NONE'
+          ? rs.accelerator
+          : rs.variant === 'VARIANT_CPU'
+            ? 'CPU'
+            : (rs.variant ?? '?');
+      const shapeSuffix = rs.shape === 'SHAPE_HIGHMEM' ? ' High-RAM' : '';
+      const text = `${base}${shapeSuffix} (${s.eligible ? '可用' : '不可用'})`;
       specsChips.appendChild(el('span', 'tool-chip', text));
     }
     cloudCard.appendChild(specsChips);
@@ -721,32 +745,53 @@ async function handlePrepareManualToken(): Promise<void> {
   }
 }
 
+function formatSubscriptionTier(raw?: string): string | null {
+  if (!raw) return null;
+  if (raw === 'SUBSCRIPTION_TIER_PRO') return 'PRO';
+  if (raw === 'SUBSCRIPTION_TIER_PRO_PLUS') return 'PRO+';
+  if (raw === 'SUBSCRIPTION_TIER_NONE') return 'FREE';
+  return raw;
+}
+
 async function handleListCloudRuntimes(): Promise<void> {
   busyAction = 'cloud-list';
   bannerState = null;
   cloudAuthRemediation = null;
   render();
   try {
-    const [rtRes, specRes] = await Promise.all([
+    const [rtRes, specRes, subRes] = await Promise.all([
       app.callServerTool({ name: 'list_colab_runtimes', arguments: {} }),
       app.callServerTool({ name: 'list_colab_runtime_specs', arguments: {} }),
+      app.callServerTool({ name: 'get_colab_subscription', arguments: {} }),
     ]);
     const rtPayload = rtRes.structuredContent as ActionResponse | undefined;
     const specPayload = specRes.structuredContent as ActionResponse | undefined;
-    if (rtPayload?.ok === false) {
-      if (rtPayload.remediation) cloudAuthRemediation = rtPayload.remediation;
-      bannerState = { kind: 'error', text: rtPayload.error || '查询云端 Runtime 失败' };
-    } else {
-      const rts = (rtPayload?.data as { runtimes?: CloudRuntime[] } | undefined)?.runtimes;
-      cloudRuntimes = Array.isArray(rts) ? rts : [];
-      const specs = (specPayload?.data as { runtimeSpecs?: CloudRuntimeSpec[] } | undefined)
-        ?.runtimeSpecs;
-      cloudSpecs = Array.isArray(specs) ? specs : [];
+    const subPayload = subRes.structuredContent as ActionResponse | undefined;
+
+    const failed = [rtPayload, specPayload, subPayload].find((p) => p?.ok === false);
+    const errRes = [rtRes, specRes, subRes].find((r) => r.isError);
+    if (failed || errRes) {
+      if (failed?.remediation) cloudAuthRemediation = failed.remediation;
       bannerState = {
-        kind: 'info',
-        text: `已获取云端 Runtime：当前运行中 ${cloudRuntimes.length} 个。`,
+        kind: 'error',
+        text: failed?.error || (errRes ? extractTextContent(errRes) : '') || '查询云端 Runtime 失败',
       };
+      return;
     }
+
+    const rts = (rtPayload?.data as { runtimes?: CloudRuntime[] } | undefined)?.runtimes;
+    cloudRuntimes = Array.isArray(rts) ? rts : [];
+    const specs = (specPayload?.data as { runtimeSpecs?: CloudRuntimeSpec[] } | undefined)
+      ?.runtimeSpecs;
+    cloudSpecs = Array.isArray(specs) ? specs : [];
+    const subTierRaw = (subPayload?.data as { tier?: string } | undefined)?.tier;
+    cloudSubscriptionTier = formatSubscriptionTier(subTierRaw);
+
+    const tierPrefix = cloudSubscriptionTier ? `订阅：${cloudSubscriptionTier} · ` : '';
+    bannerState = {
+      kind: 'info',
+      text: `已获取云端 Runtime：${tierPrefix}当前运行中 ${cloudRuntimes.length} 个。`,
+    };
   } catch (err) {
     bannerState = {
       kind: 'error',

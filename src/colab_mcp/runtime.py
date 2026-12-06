@@ -19,12 +19,16 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import threading
 from typing import Any
 import uuid
+import warnings
 
 from fastmcp import FastMCP
 from fastmcp.tools.tool import ToolResult
 import google.auth
+from google.auth import _cloud_sdk as google_cloud_sdk
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from mcp.types import TextContent
 import requests
@@ -64,6 +68,18 @@ class ColabApiError(RuntimeError):
         if self.remediation:
             payload["remediation"] = self.remediation
         return payload
+
+
+def _safe_gcloud_subprocess(command: tuple[str, ...] | list[str]) -> bytes:
+    """Run gcloud without inheriting an open MCP stdio stdin pipe on Windows."""
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "timeout": 5,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.check_output(command, **kwargs)
 
 
 def _redact_runtime(runtime: Any) -> Any:
@@ -178,6 +194,11 @@ def _normalize_runtime_spec(
         var = "VARIANT_GPU"
     elif var in ("TPU", "VARIANT_TPU"):
         var = "VARIANT_TPU"
+    if (
+        acc in ("V5E1", "V6E1", "V2_8", "V2-8", "V5E_1", "V6E_1")
+        or acc.startswith(("V2", "V3", "V4", "V5", "V6", "TPU"))
+    ) and var == "VARIANT_GPU":
+        var = "VARIANT_TPU"
     return {
         "variant": var,
         "accelerator": acc,
@@ -199,14 +220,37 @@ class ColabApiClient:
         )
         self.quota_project = quota_project or os.environ.get(COLAB_QUOTA_PROJECT_ENV)
         self.session = session or requests.Session()
+        self._lock = threading.Lock()
         self._session_id: str | None = None
+        self._initialized: bool = False
         self._creds: Any | None = None
         self._default_project: str | None = None
 
     def _get_token_and_project(self) -> tuple[str, str | None]:
         try:
             if self._creds is None:
-                creds, default_project = google.auth.default()
+                orig_run_sub = google_cloud_sdk._run_subprocess_ignore_stderr
+                orig_get_proj = google_cloud_sdk.get_project_id
+                google_cloud_sdk._run_subprocess_ignore_stderr = _safe_gcloud_subprocess
+                if self.quota_project:
+                    google_cloud_sdk.get_project_id = lambda: self.quota_project
+                try:
+                    with warnings.catch_warnings():
+                        if self.quota_project:
+                            warnings.filterwarnings(
+                                "ignore",
+                                message=".*without a quota project.*",
+                                category=UserWarning,
+                            )
+                        if self.quota_project:
+                            creds, default_project = google.auth.default(
+                                quota_project_id=self.quota_project
+                            )
+                        else:
+                            creds, default_project = google.auth.default()
+                finally:
+                    google_cloud_sdk._run_subprocess_ignore_stderr = orig_run_sub
+                    google_cloud_sdk.get_project_id = orig_get_proj
                 if getattr(creds, "requires_scopes", False):
                     creds = creds.with_scopes([COLAB_SCOPE])
                 self._creds = creds
@@ -244,7 +288,7 @@ class ColabApiClient:
         params: dict[str, Any] | None = None,
         *,
         notify: bool = False,
-        timeout: int = 45,
+        timeout: int | float | tuple[int, int] = (10, 45),
     ) -> dict[str, Any] | None:
         token, project = self._get_token_and_project()
         headers = {
@@ -264,9 +308,17 @@ class ColabApiClient:
         if not notify:
             body["id"] = str(uuid.uuid4())
 
-        resp = self.session.post(
-            self.endpoint, headers=headers, json=body, timeout=timeout
-        )
+        try:
+            resp = self.session.post(
+                self.endpoint, headers=headers, json=body, timeout=timeout
+            )
+        except requests.RequestException as exc:
+            self._session_id = None
+            self._initialized = False
+            raise ColabApiError(
+                f"Network error calling Colab API: {exc}",
+                error_code="NETWORK_ERROR",
+            ) from exc
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
         if sid:
             self._session_id = sid
@@ -294,7 +346,7 @@ class ColabApiClient:
         return parsed.get("result")
 
     def _ensure_session(self) -> None:
-        if self._session_id:
+        if self._initialized or self._session_id:
             return
         self._rpc(
             "initialize",
@@ -308,55 +360,67 @@ class ColabApiClient:
             self._rpc("notifications/initialized", {}, notify=True)
         except Exception:
             pass
+        self._initialized = True
 
     def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        self._ensure_session()
-        try:
-            res = self._rpc(
-                "tools/call", {"name": name, "arguments": arguments or {}}, timeout=90
-            )
-        except ColabApiError as exc:
-            if "404" in str(exc) or "session" in str(exc).lower():
-                self._session_id = None
-                self._ensure_session()
+        rpc_timeout = (10, 90) if name == "create_runtime" else (10, 30)
+        with self._lock:
+            self._ensure_session()
+            try:
                 res = self._rpc(
                     "tools/call",
                     {"name": name, "arguments": arguments or {}},
-                    timeout=90,
+                    timeout=rpc_timeout,
                 )
-            else:
-                raise
+            except ColabApiError as exc:
+                if "404" in str(exc) or "session" in str(exc).lower():
+                    self._session_id = None
+                    self._initialized = False
+                    self._ensure_session()
+                    res = self._rpc(
+                        "tools/call",
+                        {"name": name, "arguments": arguments or {}},
+                        timeout=rpc_timeout,
+                    )
+                else:
+                    raise
 
-        result = res or {}
-        content = result.get("content") or []
-        text = "\n".join(
-            block.get("text", "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        ).strip()
-        structured = result.get("structuredContent")
-        if structured is None and text:
-            try:
-                structured = json.loads(text)
-            except json.JSONDecodeError:
-                structured = None
-        if result.get("isError"):
-            lowered = text.lower()
-            code = (
-                "QUOTA_OR_PRECONDITION"
-                if "failed_precondition" in lowered or "resource_exhausted" in lowered
-                else "API_ERROR"
-            )
-            raise ColabApiError(text or f"Colab API tool {name} failed.", error_code=code)
+            result = res or {}
+            content = result.get("content") or []
+            text = "\n".join(
+                block.get("text", "")
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            ).strip()
+            structured = result.get("structuredContent")
+            if structured is None and text:
+                try:
+                    structured = json.loads(text)
+                except json.JSONDecodeError:
+                    structured = None
+            if result.get("isError"):
+                lowered = text.lower()
+                code = (
+                    "QUOTA_OR_PRECONDITION"
+                    if "failed_precondition" in lowered or "resource_exhausted" in lowered
+                    else "API_ERROR"
+                )
+                raise ColabApiError(
+                    text or f"Colab API tool {name} failed.", error_code=code
+                )
 
-        redacted = _redact_payload(structured) if structured is not None else None
-        return {
-            "ok": True,
-            "data": redacted,
-            "text": text if structured is None else json.dumps(redacted, ensure_ascii=False),
-        }
+            redacted = _redact_payload(structured) if structured is not None else None
+            return {
+                "ok": True,
+                "data": redacted,
+                "text": (
+                    text
+                    if structured is None
+                    else json.dumps(redacted, ensure_ascii=False)
+                ),
+            }
 
 
 def _result(payload: dict[str, Any], message: str) -> ToolResult:
@@ -416,7 +480,7 @@ def register_runtime_tools(
         name="create_colab_runtime",
         description=(
             "Create a Google Colab cloud runtime with the requested accelerator "
-            "(e.g. T4, L4, A100, or NONE/CPU) via the official Colab API."
+            "(e.g. T4, L4, G4, A100, V5E1, V6E1, or NONE/CPU) via the official Colab API."
         ),
     )
     async def create_colab_runtime(
