@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -24,8 +25,18 @@ from fastmcp import FastMCP
 from fastmcp.tools.tool import ToolResult
 from mcp.types import TextContent
 
-from colab_mcp.files import MARKER_PREFIX, run_ephemeral_python, validate_remote_path
+from colab_mcp.files import (
+    MARKER_PREFIX,
+    _parse_marker_json,
+    run_ephemeral_python,
+    validate_remote_path,
+)
 from colab_mcp.panel import MAX_OUTPUT_CHARS, _truncate
+from colab_mcp.runtime import (
+    ColabApiClient,
+    ColabApiError,
+    _normalize_runtime_name,
+)
 from colab_mcp.session import ColabSessionProxy
 
 JOBS_DIR = "/content/.colab_mcp_jobs"
@@ -49,23 +60,81 @@ def _result(payload: dict[str, Any], message: str) -> ToolResult:
     )
 
 
-def register_job_tools(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
-    """Register non-blocking Colab background job tools."""
+def register_job_tools(
+    mcp: FastMCP,
+    session_mcp: ColabSessionProxy | None,
+    api_client: ColabApiClient | None = None,
+    registry: Any | None = None,
+) -> None:
+    """Register non-blocking Colab background job tools (browser or headless runtime)."""
     if getattr(mcp, "_colab_jobs_registered", False):
         return
     setattr(mcp, "_colab_jobs_registered", True)
+
+    def _get_api_client() -> ColabApiClient:
+        return api_client if api_client is not None else ColabApiClient()
+
+    def _run_headless_sync(runtime_name: str, code: str) -> dict[str, Any]:
+        client = _get_api_client()
+        rt_name = _normalize_runtime_name(runtime_name)
+        sess_res = client.call_tool(
+            "create_session",
+            {"parent": rt_name, "sessionId": "colab-mcp-jobs"},
+        )
+        sess_data = sess_res.get("data") if isinstance(sess_res, dict) else None
+        session_full = (
+            sess_data.get("name")
+            if isinstance(sess_data, dict) and sess_data.get("name")
+            else f"{rt_name}/sessions/colab-mcp-jobs"
+        )
+        exec_res = client.execute_runtime_code(
+            code, session_name=session_full, timeout_seconds=120
+        )
+        combined = "\n".join(
+            part
+            for part in (
+                exec_res.get("stdout") or "",
+                exec_res.get("stderr") or "",
+            )
+            if part
+        ).strip()
+        parsed = _parse_marker_json(combined)
+        if not parsed.get("ok") and exec_res.get("execution_error"):
+            return {"ok": False, "error": exec_res["text"]}
+        return parsed
+
+    async def _exec_job_python(
+        code: str,
+        *,
+        runtime_name: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        rt_clean = (runtime_name or "").strip()
+        if rt_clean:
+            try:
+                return await asyncio.to_thread(_run_headless_sync, rt_clean, code)
+            except ColabApiError as exc:
+                return exc.to_payload()
+        if session_id is not None or registry is not None:
+            return await run_ephemeral_python(
+                session_mcp, code, registry=registry, session_id=session_id
+            )
+        return await run_ephemeral_python(session_mcp, code)
 
     @mcp.tool(
         name="start_colab_job",
         description=(
             "Start a detached long-running shell command in Google Colab without "
-            "blocking the MCP call. Writes logs to /content/.colab_mcp_jobs/<name>.log."
+            "blocking the MCP call. Writes logs to /content/.colab_mcp_jobs/<name>.log. "
+            "Pass runtime_name to run directly on a cloud runtime without a browser tab."
         ),
     )
     async def start_colab_job(
         name: str,
         command: str,
         cwd: str = "/content",
+        runtime_name: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
         try:
             job_name = validate_job_name(name)
@@ -156,7 +225,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            res = await run_ephemeral_python(session_mcp, code)
+            res = await _exec_job_python(
+                code, runtime_name=runtime_name, session_id=session_id
+            )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
@@ -170,11 +241,16 @@ except Exception as exc:
 
     @mcp.tool(
         name="poll_colab_job",
-        description="Check status, exit code, and trailing log lines of a Colab background job.",
+        description=(
+            "Check status, exit code, and trailing log lines of a Colab background job. "
+            "Pass runtime_name to query a cloud runtime without a browser tab."
+        ),
     )
     async def poll_colab_job(
         name: str,
         tail_lines: int = 80,
+        runtime_name: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
         try:
             job_name = validate_job_name(name)
@@ -245,7 +321,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            res = await run_ephemeral_python(session_mcp, code)
+            res = await _exec_job_python(
+                code, runtime_name=runtime_name, session_id=session_id
+            )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
@@ -262,11 +340,16 @@ except Exception as exc:
 
     @mcp.tool(
         name="stop_colab_job",
-        description="Stop a running Colab background job by sending SIGTERM (or SIGKILL when force=true).",
+        description=(
+            "Stop a running Colab background job by sending SIGTERM (or SIGKILL when force=true). "
+            "Pass runtime_name for headless cloud runtimes."
+        ),
     )
     async def stop_colab_job(
         name: str,
         force: bool = False,
+        runtime_name: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
         try:
             job_name = validate_job_name(name)
@@ -313,7 +396,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            res = await run_ephemeral_python(session_mcp, code)
+            res = await _exec_job_python(
+                code, runtime_name=runtime_name, session_id=session_id
+            )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
@@ -327,9 +412,15 @@ except Exception as exc:
 
     @mcp.tool(
         name="list_colab_jobs",
-        description="List tracked background jobs under /content/.colab_mcp_jobs/.",
+        description=(
+            "List tracked background jobs under /content/.colab_mcp_jobs/. "
+            "Pass runtime_name to inspect a headless cloud runtime without a browser tab."
+        ),
     )
-    async def list_colab_jobs() -> ToolResult:
+    async def list_colab_jobs(
+        runtime_name: str | None = None,
+        session_id: str | None = None,
+    ) -> ToolResult:
         code = f"""
 import glob, json, os
 jobs_dir = {json.dumps(JOBS_DIR)}
@@ -380,7 +471,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            res = await run_ephemeral_python(session_mcp, code)
+            res = await _exec_job_python(
+                code, runtime_name=runtime_name, session_id=session_id
+            )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])

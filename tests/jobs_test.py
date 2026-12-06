@@ -118,3 +118,77 @@ class TestJobTools:
                 assert res.structured_content["ok"] is False
                 assert "inside /content" in res.structured_content["error"]
             mock_exec.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_headless_runtime_jobs_lifecycle(self):
+        import json as _json
+        from unittest.mock import Mock
+        from colab_mcp import files, runtime
+
+        fake_api = Mock(spec=runtime.ColabApiClient)
+        fake_api.call_tool = Mock(
+            return_value={
+                "ok": True,
+                "data": {"name": "runtimes/rt-9/sessions/colab-mcp-jobs"},
+            }
+        )
+        fake_api.execute_runtime_code = Mock(
+            side_effect=[
+                {
+                    "ok": True,
+                    "stdout": files.MARKER_PREFIX
+                    + _json.dumps(
+                        {
+                            "ok": True,
+                            "name": "train",
+                            "pid": 888,
+                            "cwd": "/content",
+                            "log_path": "/content/.colab_mcp_jobs/train.log",
+                            "status": "running",
+                        }
+                    ),
+                },
+                {
+                    "ok": True,
+                    "stdout": files.MARKER_PREFIX
+                    + _json.dumps(
+                        {
+                            "ok": True,
+                            "jobs": [
+                                {
+                                    "name": "train",
+                                    "pid": 888,
+                                    "cwd": "/content",
+                                    "command": "python train.py",
+                                    "log_path": "/content/.colab_mcp_jobs/train.log",
+                                    "status": "running",
+                                    "exit_code": None,
+                                }
+                            ],
+                        }
+                    ),
+                },
+            ]
+        )
+
+        m = FastMCP("HeadlessJobsTest")
+        jobs.register_job_tools(m, None, api_client=fake_api)
+
+        with patch("colab_mcp.jobs.run_ephemeral_python", AsyncMock()) as browser_exec:
+            async with Client(m) as client:
+                s_res = await client.call_tool(
+                    "start_colab_job",
+                    {
+                        "name": "train",
+                        "command": "python train.py",
+                        "runtime_name": "runtimes/rt-9",
+                    },
+                )
+                assert s_res.structured_content["ok"] is True
+                assert s_res.structured_content["pid"] == 888
+
+                l_res = await client.call_tool(
+                    "list_colab_jobs", {"runtime_name": "runtimes/rt-9"}
+                )
+                assert len(l_res.structured_content["jobs"]) == 1
+            browser_exec.assert_not_awaited()

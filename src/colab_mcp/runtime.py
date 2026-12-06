@@ -17,10 +17,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+from datetime import datetime
+import hashlib
 import json
 import os
+from pathlib import PurePosixPath
 import subprocess
 import threading
+import time
 from typing import Any
 import uuid
 import warnings
@@ -43,6 +49,9 @@ REAUTH_CMD = (
     "https://www.googleapis.com/auth/cloud-platform,"
     'openid,https://www.googleapis.com/auth/userinfo.email"'
 )
+HEADLESS_CHUNK_BYTES = 32 * 1024 * 1024
+HEADLESS_DEFAULT_MAX_BYTES = 100 * 1024 * 1024
+_PROXY_TOKEN_REFRESH_MARGIN_SECS = 120.0
 
 
 class ColabApiError(RuntimeError):
@@ -198,6 +207,40 @@ def _runtime_spec_sort_key(item: Any) -> tuple[int, int, int, str]:
     )
 
 
+def _normalize_runtime_name(name: str) -> str:
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise ColabApiError("runtime name must not be empty.", error_code="INVALID_INPUT")
+    return cleaned if cleaned.startswith("runtimes/") else f"runtimes/{cleaned}"
+
+
+def _normalize_session_name(session_name: str, runtime_name: str | None = None) -> str:
+    cleaned = (session_name or "").strip()
+    if not cleaned:
+        raise ColabApiError("session_name must not be empty.", error_code="INVALID_INPUT")
+    if cleaned.startswith("runtimes/") and "/sessions/" in cleaned:
+        return cleaned
+    if not runtime_name or not runtime_name.strip():
+        raise ColabApiError(
+            "Provide full session name (runtimes/{id}/sessions/{sid}) or specify runtime_name.",
+            error_code="INVALID_INPUT",
+        )
+    return f"{_normalize_runtime_name(runtime_name)}/sessions/{cleaned}"
+
+
+def _parse_rfc3339(ts: str | None) -> float | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _to_jupyter_rel_path(remote_path: str) -> str:
+    return (remote_path or "").strip().lstrip("/")
+
+
 def _normalize_runtime_spec(
     accelerator: str,
     variant: str,
@@ -248,68 +291,83 @@ class ColabApiClient:
             endpoint or os.environ.get(COLAB_API_URL_ENV) or DEFAULT_COLAB_API_URL
         )
         self.quota_project = quota_project or os.environ.get(COLAB_QUOTA_PROJECT_ENV)
+        self._custom_session = session
         self.session = session or requests.Session()
-        self._lock = threading.Lock()
+        self._thread_local = threading.local()
+        self._lock = threading.RLock()
         self._session_id: str | None = None
         self._initialized: bool = False
         self._creds: Any | None = None
         self._default_project: str | None = None
+        self._runtime_conn_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_http_session(self) -> requests.Session:
+        if self._custom_session is not None:
+            return self._custom_session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._thread_local.session = sess
+        return sess
 
     def _get_token_and_project(self) -> tuple[str, str | None]:
-        try:
-            if self._creds is None:
-                orig_run_sub = google_cloud_sdk._run_subprocess_ignore_stderr
-                orig_get_proj = google_cloud_sdk.get_project_id
-                google_cloud_sdk._run_subprocess_ignore_stderr = _safe_gcloud_subprocess
-                if self.quota_project:
-                    google_cloud_sdk.get_project_id = lambda: self.quota_project
-                try:
-                    with warnings.catch_warnings():
-                        if self.quota_project:
-                            warnings.filterwarnings(
-                                "ignore",
-                                message=".*without a quota project.*",
-                                category=UserWarning,
-                            )
-                        if self.quota_project:
-                            creds, default_project = google.auth.default(
-                                quota_project_id=self.quota_project
-                            )
-                        else:
-                            creds, default_project = google.auth.default()
-                finally:
-                    google_cloud_sdk._run_subprocess_ignore_stderr = orig_run_sub
-                    google_cloud_sdk.get_project_id = orig_get_proj
-                if getattr(creds, "requires_scopes", False):
-                    creds = creds.with_scopes([COLAB_SCOPE])
-                self._creds = creds
-                self._default_project = default_project
-            if not getattr(self._creds, "valid", False) or not getattr(
-                self._creds, "token", None
-            ):
-                self._creds.refresh(GoogleAuthRequest())
-        except Exception as exc:
-            self._creds = None
-            raise ColabApiError(
-                f"Failed to obtain Google ADC credentials: {exc}",
-                error_code="AUTH_ERROR",
-                remediation=REAUTH_CMD,
-            ) from exc
+        with self._lock:
+            try:
+                if self._creds is None:
+                    orig_run_sub = google_cloud_sdk._run_subprocess_ignore_stderr
+                    orig_get_proj = google_cloud_sdk.get_project_id
+                    google_cloud_sdk._run_subprocess_ignore_stderr = (
+                        _safe_gcloud_subprocess
+                    )
+                    if self.quota_project:
+                        google_cloud_sdk.get_project_id = lambda: self.quota_project
+                    try:
+                        with warnings.catch_warnings():
+                            if self.quota_project:
+                                warnings.filterwarnings(
+                                    "ignore",
+                                    message=".*without a quota project.*",
+                                    category=UserWarning,
+                                )
+                            if self.quota_project:
+                                creds, default_project = google.auth.default(
+                                    quota_project_id=self.quota_project
+                                )
+                            else:
+                                creds, default_project = google.auth.default()
+                    finally:
+                        google_cloud_sdk._run_subprocess_ignore_stderr = orig_run_sub
+                        google_cloud_sdk.get_project_id = orig_get_proj
+                    if getattr(creds, "requires_scopes", False):
+                        creds = creds.with_scopes([COLAB_SCOPE])
+                    self._creds = creds
+                    self._default_project = default_project
+                if not getattr(self._creds, "valid", False) or not getattr(
+                    self._creds, "token", None
+                ):
+                    self._creds.refresh(GoogleAuthRequest())
+            except Exception as exc:
+                self._creds = None
+                raise ColabApiError(
+                    f"Failed to obtain Google ADC credentials: {exc}",
+                    error_code="AUTH_ERROR",
+                    remediation=REAUTH_CMD,
+                ) from exc
 
-        token = getattr(self._creds, "token", None)
-        if not token:
-            self._creds = None
-            raise ColabApiError(
-                "Obtained empty ADC access token.",
-                error_code="AUTH_ERROR",
-                remediation=REAUTH_CMD,
+            token = getattr(self._creds, "token", None)
+            if not token:
+                self._creds = None
+                raise ColabApiError(
+                    "Obtained empty ADC access token.",
+                    error_code="AUTH_ERROR",
+                    remediation=REAUTH_CMD,
+                )
+            project = (
+                self.quota_project
+                or getattr(self._creds, "quota_project_id", None)
+                or self._default_project
             )
-        project = (
-            self.quota_project
-            or getattr(self._creds, "quota_project_id", None)
-            or self._default_project
-        )
-        return token, project
+            return token, project
 
     def _rpc(
         self,
@@ -319,7 +377,9 @@ class ColabApiClient:
         notify: bool = False,
         timeout: int | float | tuple[int, int] = (10, 45),
     ) -> dict[str, Any] | None:
-        token, project = self._get_token_and_project()
+        with self._lock:
+            token, project = self._get_token_and_project()
+            sid_header = self._session_id
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -328,8 +388,8 @@ class ColabApiClient:
         }
         if project:
             headers["X-Goog-User-Project"] = project
-        if self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
+        if sid_header:
+            headers["Mcp-Session-Id"] = sid_header
 
         body: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
@@ -337,24 +397,28 @@ class ColabApiClient:
         if not notify:
             body["id"] = str(uuid.uuid4())
 
+        http_sess = self._get_http_session()
         try:
-            resp = self.session.post(
+            resp = http_sess.post(
                 self.endpoint, headers=headers, json=body, timeout=timeout
             )
         except requests.RequestException as exc:
-            self._session_id = None
-            self._initialized = False
+            with self._lock:
+                self._session_id = None
+                self._initialized = False
             raise ColabApiError(
                 f"Network error calling Colab API: {exc}",
                 error_code="NETWORK_ERROR",
             ) from exc
         sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
         if sid:
-            self._session_id = sid
+            with self._lock:
+                self._session_id = sid
 
         if not resp.ok:
             if resp.status_code in (401, 403):
-                self._creds = None
+                with self._lock:
+                    self._creds = None
             raise _classify_http_error(resp.status_code, resp.text)
 
         if notify:
@@ -375,27 +439,65 @@ class ColabApiClient:
         return parsed.get("result")
 
     def _ensure_session(self) -> None:
-        if self._initialized or self._session_id:
-            return
-        self._rpc(
-            "initialize",
-            {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name": "colab-mcp-fork", "version": "1.1.0"},
-            },
-        )
-        try:
-            self._rpc("notifications/initialized", {}, notify=True)
-        except Exception:
-            pass
-        self._initialized = True
-
-    def call_tool(
-        self, name: str, arguments: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
-        rpc_timeout = (10, 90) if name == "create_runtime" else (10, 30)
         with self._lock:
+            if self._initialized or self._session_id:
+                return
+            self._rpc(
+                "initialize",
+                {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "colab-mcp-fork", "version": "1.2.0"},
+                },
+            )
+            try:
+                self._rpc("notifications/initialized", {}, notify=True)
+            except Exception:
+                pass
+            self._initialized = True
+
+    def _cache_runtime_entry(self, rt_obj: Any) -> None:
+        if not isinstance(rt_obj, dict):
+            return
+        rt_name = rt_obj.get("name")
+        conn = rt_obj.get("connectionInfo")
+        if not isinstance(rt_name, str) or not isinstance(conn, dict):
+            return
+        url = conn.get("url")
+        token = conn.get("token")
+        if url and token:
+            with self._lock:
+                self._runtime_conn_cache[rt_name] = {
+                    "url": str(url).rstrip("/"),
+                    "token": str(token),
+                    "expires_at": _parse_rfc3339(conn.get("expireTime")),
+                }
+
+    def _cache_connection_from_raw(self, raw_data: Any) -> None:
+        if not isinstance(raw_data, dict):
+            return
+        if "name" in raw_data and "connectionInfo" in raw_data:
+            self._cache_runtime_entry(raw_data)
+        if isinstance(raw_data.get("runtime"), dict):
+            self._cache_runtime_entry(raw_data["runtime"])
+        if isinstance(raw_data.get("runtimes"), list):
+            for item in raw_data["runtimes"]:
+                self._cache_runtime_entry(item)
+
+    def _evict_runtime_connection(self, runtime_name: str) -> None:
+        with self._lock:
+            self._runtime_conn_cache.pop(runtime_name, None)
+
+    def call_tool_raw(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout: tuple[int, int] | None = None,
+    ) -> tuple[dict[str, Any], Any]:
+        rpc_timeout = timeout or ((10, 90) if name == "create_runtime" else (10, 30))
+        lock_ctx = self._lock if self._custom_session is not None else contextlib.nullcontext()
+        with lock_ctx:
             self._ensure_session()
             try:
                 res = self._rpc(
@@ -405,8 +507,9 @@ class ColabApiClient:
                 )
             except ColabApiError as exc:
                 if "404" in str(exc) or "session" in str(exc).lower():
-                    self._session_id = None
-                    self._initialized = False
+                    with self._lock:
+                        self._session_id = None
+                        self._initialized = False
                     self._ensure_session()
                     res = self._rpc(
                         "tools/call",
@@ -440,8 +543,12 @@ class ColabApiClient:
                     text or f"Colab API tool {name} failed.", error_code=code
                 )
 
+            self._cache_connection_from_raw(structured)
+            if name == "delete_runtime" and isinstance(arguments, dict) and arguments.get("name"):
+                self._evict_runtime_connection(str(arguments["name"]))
+
             redacted = _redact_payload(structured) if structured is not None else None
-            return {
+            payload = {
                 "ok": True,
                 "data": redacted,
                 "text": (
@@ -450,6 +557,320 @@ class ColabApiClient:
                     else json.dumps(redacted, ensure_ascii=False)
                 ),
             }
+            return payload, structured
+
+    def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        payload, _ = self.call_tool_raw(name, arguments)
+        return payload
+
+    def get_runtime_connection(
+        self, runtime_name: str, *, force_refresh: bool = False
+    ) -> tuple[str, str]:
+        rt_name = _normalize_runtime_name(runtime_name)
+        with self._lock:
+            cached = self._runtime_conn_cache.get(rt_name)
+        if cached and not force_refresh:
+            exp = cached.get("expires_at")
+            if exp is None or (exp - time.time()) > _PROXY_TOKEN_REFRESH_MARGIN_SECS:
+                return str(cached["url"]), str(cached["token"])
+
+        self.call_tool_raw("get_runtime", {"name": rt_name})
+        with self._lock:
+            refreshed = self._runtime_conn_cache.get(rt_name)
+        if not refreshed or not refreshed.get("url") or not refreshed.get("token"):
+            raise ColabApiError(
+                f"Runtime '{rt_name}' did not return active connectionInfo.",
+                error_code="CONNECTION_UNAVAILABLE",
+            )
+        return str(refreshed["url"]), str(refreshed["token"])
+
+    def _jupyter_request(
+        self,
+        runtime_name: str,
+        method: str,
+        rel_endpoint: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, str] | None = None,
+        stream: bool = False,
+        retry_on_404: bool = True,
+        timeout: tuple[int, int] = (10, 120),
+    ) -> requests.Response:
+        url, token = self.get_runtime_connection(runtime_name)
+        http_sess = self._get_http_session()
+        target = f"{url.rstrip('/')}/{rel_endpoint.lstrip('/')}"
+        try:
+            resp = http_sess.request(
+                method,
+                target,
+                headers={"X-Colab-Runtime-Proxy-Token": token},
+                json=json_body,
+                params=params,
+                stream=stream,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise ColabApiError(
+                f"Runtime HTTP error contacting Jupyter server: {exc}",
+                error_code="NETWORK_ERROR",
+            ) from exc
+
+        if resp.status_code == 404 and retry_on_404:
+            resp.close()
+            url, token = self.get_runtime_connection(runtime_name, force_refresh=True)
+            target = f"{url.rstrip('/')}/{rel_endpoint.lstrip('/')}"
+            try:
+                resp = http_sess.request(
+                    method,
+                    target,
+                    headers={"X-Colab-Runtime-Proxy-Token": token},
+                    json=json_body,
+                    params=params,
+                    stream=stream,
+                    timeout=timeout,
+                )
+            except requests.RequestException as exc:
+                raise ColabApiError(
+                    f"Runtime HTTP retry failed: {exc}",
+                    error_code="NETWORK_ERROR",
+                ) from exc
+        return resp
+
+    def runtime_list_files(
+        self, runtime_name: str, remote_dir: str = "/content"
+    ) -> list[dict[str, Any]]:
+        rel_dir = _to_jupyter_rel_path(remote_dir)
+        resp = self._jupyter_request(
+            runtime_name,
+            "GET",
+            f"api/contents/{rel_dir}",
+            params={"content": "1"},
+        )
+        if resp.status_code == 404:
+            raise ColabApiError(
+                f"Remote directory not found: {remote_dir}",
+                error_code="NOT_FOUND",
+            )
+        if not resp.ok:
+            raise _classify_http_error(resp.status_code, resp.text)
+        data = resp.json()
+        if isinstance(data, dict) and data.get("type") == "directory":
+            entries = data.get("content") or []
+            out: list[dict[str, Any]] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                entry_path = "/" + str(entry.get("path") or "").lstrip("/")
+                out.append(
+                    {
+                        "name": entry.get("name", ""),
+                        "path": entry_path,
+                        "type": entry.get("type", "file"),
+                        "size": entry.get("size"),
+                        "last_modified": entry.get("last_modified"),
+                    }
+                )
+            out.sort(key=lambda item: (0 if item["type"] == "directory" else 1, str(item["name"])))
+            return out
+        if isinstance(data, dict):
+            return [
+                {
+                    "name": data.get("name", PurePosixPath(remote_dir).name if remote_dir else ""),
+                    "path": "/" + str(data.get("path") or rel_dir).lstrip("/"),
+                    "type": data.get("type", "file"),
+                    "size": data.get("size"),
+                    "last_modified": data.get("last_modified"),
+                }
+            ]
+        return []
+
+    def runtime_upload_bytes(
+        self,
+        runtime_name: str,
+        remote_path: str,
+        data: bytes,
+        *,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        rel_path = _to_jupyter_rel_path(remote_path)
+        if not overwrite:
+            probe = self._jupyter_request(
+                runtime_name,
+                "GET",
+                f"api/contents/{rel_path}",
+                params={"content": "0"},
+                retry_on_404=False,
+            )
+            if probe.ok:
+                raise ColabApiError(
+                    f"Remote file already exists: {remote_path}",
+                    error_code="FILE_EXISTS",
+                )
+
+        parts = PurePosixPath(rel_path).parts
+        # Ensure parent subdirectories under /content exist level by level.
+        for idx in range(2, len(parts)):
+            parent_rel = "/".join(parts[:idx])
+            dir_resp = self._jupyter_request(
+                runtime_name,
+                "PUT",
+                f"api/contents/{parent_rel}",
+                json_body={"type": "directory"},
+            )
+            if not dir_resp.ok and dir_resp.status_code != 409:
+                raise _classify_http_error(dir_resp.status_code, dir_resp.text)
+
+        total = len(data)
+        if total <= HEADLESS_CHUNK_BYTES:
+            body = {
+                "type": "file",
+                "format": "base64",
+                "content": base64.b64encode(data).decode("ascii"),
+            }
+            put_resp = self._jupyter_request(
+                runtime_name, "PUT", f"api/contents/{rel_path}", json_body=body
+            )
+            if not put_resp.ok:
+                raise _classify_http_error(put_resp.status_code, put_resp.text)
+        else:
+            chunks = [
+                data[pos : pos + HEADLESS_CHUNK_BYTES]
+                for pos in range(0, total, HEADLESS_CHUNK_BYTES)
+            ]
+            last_idx = len(chunks) - 1
+            for idx, piece in enumerate(chunks):
+                chunk_num = -1 if idx == last_idx else idx + 1
+                body = {
+                    "type": "file",
+                    "format": "base64",
+                    "content": base64.b64encode(piece).decode("ascii"),
+                    "chunk": chunk_num,
+                }
+                put_resp = self._jupyter_request(
+                    runtime_name, "PUT", f"api/contents/{rel_path}", json_body=body
+                )
+                if not put_resp.ok:
+                    raise _classify_http_error(put_resp.status_code, put_resp.text)
+
+        return {
+            "size": total,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    def runtime_download_bytes(
+        self,
+        runtime_name: str,
+        remote_path: str,
+        *,
+        max_bytes: int = HEADLESS_DEFAULT_MAX_BYTES,
+    ) -> bytes:
+        rel_path = _to_jupyter_rel_path(remote_path)
+        resp = self._jupyter_request(
+            runtime_name,
+            "GET",
+            f"files/{rel_path}",
+            stream=True,
+        )
+        try:
+            if resp.status_code == 404:
+                raise ColabApiError(
+                    f"Remote file not found: {remote_path}",
+                    error_code="NOT_FOUND",
+                )
+            if not resp.ok:
+                raise _classify_http_error(resp.status_code, resp.text)
+
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    raise ColabApiError(
+                        f"Remote file exceeds max_bytes limit ({max_bytes} bytes).",
+                        error_code="FILE_TOO_LARGE",
+                    )
+                buf.extend(chunk)
+            return bytes(buf)
+        finally:
+            resp.close()
+
+    def execute_runtime_code(
+        self,
+        code: str,
+        *,
+        runtime_name: str | None = None,
+        session_name: str | None = None,
+        execution_id: str | None = None,
+        timeout_seconds: int = 120,
+    ) -> dict[str, Any]:
+        if not code or not code.strip():
+            raise ColabApiError("code must not be empty.", error_code="INVALID_INPUT")
+        rt_clean = (runtime_name or "").strip()
+        sess_clean = (session_name or "").strip()
+        if rt_clean and sess_clean:
+            if sess_clean.startswith("runtimes/") and "/sessions/" in sess_clean:
+                raise ColabApiError(
+                    "Specify either runtime_name or session_name, not both.",
+                    error_code="INVALID_INPUT",
+                )
+            # Short session ID paired with runtime_name -> normalized full session path
+            sess_clean = _normalize_session_name(sess_clean, rt_clean)
+            rt_clean = ""
+
+        if not rt_clean and not sess_clean:
+            raise ColabApiError(
+                "Provide runtime_name or session_name.",
+                error_code="INVALID_INPUT",
+            )
+
+        args: dict[str, Any] = {"code": code}
+        exec_id_used: str | None = None
+        if sess_clean:
+            args["session"] = sess_clean
+            exec_id_used = (execution_id or "").strip() or str(uuid.uuid4())
+            args["executionId"] = exec_id_used
+        else:
+            args["runtime"] = _normalize_runtime_name(rt_clean)
+
+        clamped = max(10, min(int(timeout_seconds), 600))
+        payload, raw = self.call_tool_raw(
+            "execute_code", args, timeout=(10, clamped + 15)
+        )
+        data = raw if isinstance(raw, dict) else (payload.get("data") or {})
+        if not isinstance(data, dict):
+            data = {}
+
+        stdout = str(data.get("stdout") or "")
+        stderr = str(data.get("stderr") or "")
+        result_val = data.get("result")
+        exec_err = data.get("executionError")
+        out_sess = data.get("session") or args.get("session")
+        truncated = bool(data.get("outputTruncated"))
+
+        parts: list[str] = []
+        if stdout:
+            parts.append(stdout.rstrip())
+        if stderr:
+            parts.append(f"[stderr]\n{stderr.rstrip()}")
+        if result_val is not None and result_val != "":
+            parts.append(f"[result] {result_val}")
+        if exec_err:
+            parts.append(f"[error] {json.dumps(exec_err, ensure_ascii=False)}")
+        summary_text = "\n".join(parts).strip() or payload.get("text") or "Executed."
+
+        return {
+            "ok": not bool(exec_err),
+            "session": out_sess,
+            "execution_id": exec_id_used,
+            "stdout": stdout,
+            "stderr": stderr,
+            "result": result_val,
+            "execution_error": exec_err,
+            "output_truncated": truncated,
+            "text": summary_text,
+        }
 
 
 def _result(payload: dict[str, Any], message: str) -> ToolResult:
@@ -561,5 +982,99 @@ def register_runtime_tools(
                 {"name": runtime_name, "allowMissing": bool(allow_missing)},
             )
             return _result(res, res["text"] or f"Deleted runtime {runtime_name}.")
+        except ColabApiError as exc:
+            return _result(exc.to_payload(), str(exc))
+
+    @mcp.tool(
+        name="get_colab_runtime",
+        description="Get details for an allocated Colab cloud runtime (redacted; caches connectionInfo server-side).",
+    )
+    async def get_colab_runtime(name: str) -> ToolResult:
+        try:
+            runtime_name = _normalize_runtime_name(name)
+            res = await asyncio.to_thread(
+                client.call_tool, "get_runtime", {"name": runtime_name}
+            )
+            return _result(res, res["text"] or f"Fetched runtime {runtime_name}.")
+        except ColabApiError as exc:
+            return _result(exc.to_payload(), str(exc))
+
+    @mcp.tool(
+        name="create_colab_session",
+        description=(
+            "Create (or reuse) a stateful Jupyter kernel session on a Colab cloud runtime "
+            "without needing a browser tab."
+        ),
+    )
+    async def create_colab_session(
+        runtime_name: str,
+        session_id: str | None = None,
+    ) -> ToolResult:
+        try:
+            parent = _normalize_runtime_name(runtime_name)
+            args: dict[str, Any] = {"parent": parent}
+            if session_id and session_id.strip():
+                args["sessionId"] = session_id.strip()
+            res = await asyncio.to_thread(client.call_tool, "create_session", args)
+            return _result(res, res["text"] or f"Created session on {parent}.")
+        except ColabApiError as exc:
+            return _result(exc.to_payload(), str(exc))
+
+    @mcp.tool(
+        name="list_colab_sessions",
+        description="List active headless Jupyter sessions on a Colab cloud runtime.",
+    )
+    async def list_colab_sessions(runtime_name: str) -> ToolResult:
+        try:
+            parent = _normalize_runtime_name(runtime_name)
+            res = await asyncio.to_thread(
+                client.call_tool, "list_sessions", {"parent": parent}
+            )
+            return _result(res, res["text"] or f"Listed sessions on {parent}.")
+        except ColabApiError as exc:
+            return _result(exc.to_payload(), str(exc))
+
+    @mcp.tool(
+        name="delete_colab_session",
+        description="Close a headless Jupyter session on a Colab cloud runtime without deleting the GPU runtime.",
+    )
+    async def delete_colab_session(
+        session_name: str,
+        runtime_name: str | None = None,
+    ) -> ToolResult:
+        try:
+            full_name = _normalize_session_name(session_name, runtime_name)
+            res = await asyncio.to_thread(
+                client.call_tool, "delete_session", {"name": full_name}
+            )
+            return _result(res, res["text"] or f"Deleted session {full_name}.")
+        except ColabApiError as exc:
+            return _result(exc.to_payload(), str(exc))
+
+    @mcp.tool(
+        name="execute_colab_code",
+        description=(
+            "Execute Python code directly on a Colab cloud runtime's Jupyter kernel without "
+            "a browser tab. Pass either session_name (stateful, supports execution_id resume) "
+            "or runtime_name (opens/uses a new stateful session)."
+        ),
+    )
+    async def execute_colab_code(
+        code: str,
+        runtime_name: str | None = None,
+        session_name: str | None = None,
+        execution_id: str | None = None,
+        timeout_seconds: int = 120,
+    ) -> ToolResult:
+        try:
+            res = await asyncio.to_thread(
+                client.execute_runtime_code,
+                code,
+                runtime_name=runtime_name,
+                session_name=session_name,
+                execution_id=execution_id,
+                timeout_seconds=timeout_seconds,
+            )
+            return _result(res, res["text"])
         except ColabApiError as exc:
             return _result(exc.to_payload(), str(exc))

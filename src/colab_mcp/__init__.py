@@ -25,7 +25,8 @@ from fastmcp.utilities import logging as fastmcp_logger
 from colab_mcp.files import register_file_tools
 from colab_mcp.jobs import register_job_tools
 from colab_mcp.panel import register_panel
-from colab_mcp.runtime import register_runtime_tools
+from colab_mcp.registry import BrowserSessionRegistry, register_registry_tools
+from colab_mcp.runtime import ColabApiClient, register_runtime_tools
 from colab_mcp.session import ColabSessionProxy
 
 
@@ -72,18 +73,23 @@ async def main_async():
     init_logger(args.log)
 
     session_mcp: ColabSessionProxy | None = None
+    registry: BrowserSessionRegistry | None = None
     if args.enable_proxy:
         logging.info("enabling session proxy tools")
         session_mcp = ColabSessionProxy()
         await session_mcp.start_proxy_server()
+        registry = BrowserSessionRegistry(session_mcp)
+        session_mcp.attach_registry(registry)
         mcp.mount(session_mcp.proxy_server)
         for middleware in session_mcp.middleware:
             mcp.add_middleware(middleware)
 
-    register_panel(mcp, session_mcp)
-    register_file_tools(mcp, session_mcp)
-    register_job_tools(mcp, session_mcp)
-    register_runtime_tools(mcp)
+    api_client = ColabApiClient()
+    register_registry_tools(mcp, registry)
+    register_panel(mcp, session_mcp, registry=registry)
+    register_file_tools(mcp, session_mcp, api_client=api_client, registry=registry)
+    register_job_tools(mcp, session_mcp, api_client=api_client, registry=registry)
+    register_runtime_tools(mcp, api_client=api_client)
 
     try:
         await mcp.run_async()

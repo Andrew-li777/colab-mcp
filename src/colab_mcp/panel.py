@@ -201,37 +201,105 @@ def load_panel_html() -> str:
     return DEFAULT_PANEL_HTML_PATH.read_text(encoding="utf-8")
 
 
+def _allowed_dirs_list() -> list[str]:
+    raw = os.environ.get("COLAB_MCP_ALLOWED_DIRS", "")
+    return [
+        str(Path(item.strip()).expanduser().resolve())
+        for item in raw.split(os.pathsep)
+        if item.strip()
+    ]
+
+
 async def build_status_snapshot(
     session_mcp: ColabSessionProxy | None,
     *,
     include_cells: bool = False,
     include_outputs: bool = False,
+    registry: Any | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a non-secret status snapshot for the Colab MCP connection."""
-    if (
-        session_mcp is None
-        or session_mcp.wss is None
-        or session_mcp.proxy_client is None
-    ):
-        return {
-            "status_code": 500,
-            "status": "PROXY_DISABLED",
-            "connected": False,
-            "ws_host": "127.0.0.1",
-            "ws_port": None,
-            "cell_count": None,
-            "unlocked_tools": [],
-            "cells": [],
-            "warning": "Runtime proxy is disabled.",
-        }
+    allowed_dirs = _allowed_dirs_list()
+    if registry is not None:
+        slot = None
+        slot_err: str | None = None
+        try:
+            slot = registry.resolve_slot(session_id)
+        except Exception as exc:
+            slot_err = str(exc)
+        if slot is None:
+            return {
+                "status_code": 500,
+                "status": "PROXY_DISABLED",
+                "connected": False,
+                "active_session_id": registry.active_session_id,
+                "session_id": session_id or registry.active_session_id,
+                "browser_sessions": registry.list_slots_summary(),
+                "allowed_dirs": allowed_dirs,
+                "ws_host": "127.0.0.1",
+                "ws_port": None,
+                "cell_count": None,
+                "unlocked_tools": [],
+                "cells": [],
+                "warning": slot_err or "Browser session slot not found.",
+            }
+        wss = slot.wss
+        proxy_client_wrapper = slot.proxy_client
+        target_sid = slot.session_id
+        active_sid = registry.active_session_id
+        browser_sessions = registry.list_slots_summary()
+    else:
+        if (
+            session_mcp is None
+            or session_mcp.wss is None
+            or session_mcp.proxy_client is None
+        ):
+            return {
+                "status_code": 500,
+                "status": "PROXY_DISABLED",
+                "connected": False,
+                "active_session_id": "default",
+                "session_id": "default",
+                "browser_sessions": [],
+                "allowed_dirs": allowed_dirs,
+                "ws_host": "127.0.0.1",
+                "ws_port": None,
+                "cell_count": None,
+                "unlocked_tools": [],
+                "cells": [],
+                "warning": "Runtime proxy is disabled.",
+            }
+        wss = session_mcp.wss
+        proxy_client_wrapper = session_mcp.proxy_client
+        target_sid = "default"
+        active_sid = "default"
+        single_conn = bool(proxy_client_wrapper.is_connected())
+        browser_sessions = [
+            {
+                "session_id": "default",
+                "label": "Default Notebook",
+                "notebook_url": "",
+                "connected": single_conn,
+                "status_code": 200 if single_conn else 503,
+                "status": "CONNECTED" if single_conn else "DISCONNECTED",
+                "ws_host": getattr(wss, "host", "127.0.0.1"),
+                "ws_port": getattr(wss, "port", None),
+                "is_active": True,
+                "is_primary": True,
+            }
+        ]
 
-    connected = bool(session_mcp.proxy_client.is_connected())
+    connected = bool(proxy_client_wrapper.is_connected())
     snapshot: dict[str, Any] = {
         "status_code": 200 if connected else 503,
         "status": "CONNECTED" if connected else "DISCONNECTED",
         "connected": connected,
-        "ws_host": session_mcp.wss.host,
-        "ws_port": session_mcp.wss.port,
+        "session_id": target_sid,
+        "active_session_id": active_sid,
+        "browser_sessions": browser_sessions,
+        "allowed_dirs": allowed_dirs,
+        "ws_host": wss.host,
+        "ws_port": wss.port,
         "cell_count": None,
         "unlocked_tools": [],
         "cells": [],
@@ -240,7 +308,7 @@ async def build_status_snapshot(
     if not connected:
         return snapshot
 
-    proxy_client = session_mcp.proxy_client.proxy_mcp_client
+    proxy_client = proxy_client_wrapper.proxy_mcp_client
     if proxy_client is None:
         snapshot["status_code"] = 503
         snapshot["status"] = "DISCONNECTED"
@@ -289,11 +357,23 @@ def _format_status_summary(snapshot: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
+def register_panel(
+    mcp: FastMCP,
+    session_mcp: ColabSessionProxy | None,
+    registry: Any | None = None,
+) -> None:
     """Register status reporting, manual attach, MCP App tools, and UI resource."""
     if getattr(mcp, "_colab_panel_registered", False):
         return
     setattr(mcp, "_colab_panel_registered", True)
+
+    def _resolve_panel_target(session_id: str | None = None):
+        if registry is not None:
+            slot = registry.resolve_slot(session_id)
+            return (slot.wss, slot.proxy_client) if slot is not None else (None, None)
+        if session_mcp is None:
+            return None, None
+        return session_mcp.wss, session_mcp.proxy_client
 
     @mcp.resource(
         PANEL_RESOURCE_URI,
@@ -310,12 +390,19 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         description=(
             "Check the current Google Colab WebSocket connection status, returning an "
             "HTTP-style status code (200 CONNECTED or 503 DISCONNECTED), local WebSocket "
-            "port, unlocked notebook tools, and optional cell previews."
+            "port, active browser session list, unlocked notebook tools, and optional cell previews."
         ),
     )
-    async def get_colab_status(include_cells: bool = False) -> ToolResult:
+    async def get_colab_status(
+        include_cells: bool = False,
+        session_id: str | None = None,
+    ) -> ToolResult:
         snapshot = await build_status_snapshot(
-            session_mcp, include_cells=include_cells, include_outputs=False
+            session_mcp,
+            include_cells=include_cells,
+            include_outputs=False,
+            registry=registry,
+            session_id=session_id,
         )
         return ToolResult(
             content=[TextContent(type="text", text=_format_status_summary(snapshot))],
@@ -331,12 +418,18 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
     )
     async def prepare_colab_browser_connection(
         notebook_url: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
-        if (
-            session_mcp is None
-            or session_mcp.wss is None
-            or session_mcp.proxy_client is None
-        ):
+        try:
+            wss, proxy_client = _resolve_panel_target(session_id)
+        except Exception as exc:
+            payload = {"ok": False, "error": str(exc)}
+            return ToolResult(
+                content=[TextContent(type="text", text=payload["error"])],
+                structured_content=payload,
+            )
+
+        if wss is None or proxy_client is None:
             payload = {
                 "ok": False,
                 "error": "Runtime proxy is disabled (500 PROXY_DISABLED).",
@@ -346,13 +439,13 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
                 structured_content=payload,
             )
 
-        if hasattr(session_mcp.proxy_client, "ensure_ready_for_reconnect"):
-            await session_mcp.proxy_client.ensure_ready_for_reconnect()
+        if hasattr(proxy_client, "ensure_ready_for_reconnect"):
+            await proxy_client.ensure_ready_for_reconnect()
 
         try:
             info = build_connection_info(
-                token=session_mcp.wss.token,
-                port=session_mcp.wss.port,
+                token=wss.token,
+                port=wss.port,
                 notebook_url=notebook_url,
             )
         except Exception as exc:
@@ -362,7 +455,7 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
                 structured_content=payload,
             )
 
-        connected = bool(session_mcp.proxy_client.is_connected())
+        connected = bool(proxy_client.is_connected())
         payload = {
             "ok": True,
             "connected": connected,
@@ -386,14 +479,17 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         title="Colab 控制台",
         description=(
             "Open the interactive Google Colab control panel in Antigravity's side pane "
-            "or sidebar to inspect connection status, connect to Colab, run cells, "
-            "manage cloud GPU runtimes, monitor background jobs, and check GPU status."
+            "or sidebar to inspect connection status, switch notebooks, run cells or headless "
+            "cloud kernels, transfer files, monitor background jobs, and manage GPU runtimes."
         ),
         meta=PANEL_TOOL_META,
     )
     async def open_colab_panel() -> ToolResult:
         snapshot = await build_status_snapshot(
-            session_mcp, include_cells=True, include_outputs=True
+            session_mcp,
+            include_cells=True,
+            include_outputs=True,
+            registry=registry,
         )
         return ToolResult(
             content=[TextContent(type="text", text=_format_status_summary(snapshot))],
@@ -405,9 +501,13 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         description="Fetch live Colab connection status and notebook cells for the UI panel.",
         meta=APP_ONLY_META,
     )
-    async def colab_panel_get_state() -> ToolResult:
+    async def colab_panel_get_state(session_id: str | None = None) -> ToolResult:
         snapshot = await build_status_snapshot(
-            session_mcp, include_cells=True, include_outputs=True
+            session_mcp,
+            include_cells=True,
+            include_outputs=True,
+            registry=registry,
+            session_id=session_id,
         )
         return ToolResult(
             content=[TextContent(type="text", text=_format_status_summary(snapshot))],
@@ -419,17 +519,29 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         description="Execute a specific Colab code cell from the control panel.",
         meta=APP_ONLY_META,
     )
-    async def colab_panel_run_cell(cell_id: str) -> ToolResult:
+    async def colab_panel_run_cell(
+        cell_id: str,
+        session_id: str | None = None,
+    ) -> ToolResult:
+        try:
+            _, wrapper = _resolve_panel_target(session_id)
+        except Exception as exc:
+            wrapper = None
+            resolve_err = str(exc)
+        else:
+            resolve_err = None
+
         if (
-            session_mcp is None
-            or session_mcp.proxy_client is None
-            or not session_mcp.proxy_client.is_connected()
-            or session_mcp.proxy_client.proxy_mcp_client is None
+            wrapper is None
+            or not wrapper.is_connected()
+            or wrapper.proxy_mcp_client is None
         ):
-            snapshot = await build_status_snapshot(session_mcp)
+            snapshot = await build_status_snapshot(
+                session_mcp, registry=registry, session_id=session_id
+            )
             payload = {
                 "ok": False,
-                "error": "Colab not connected (503)",
+                "error": resolve_err or "Colab not connected (503)",
                 "state": snapshot,
             }
             return ToolResult(
@@ -437,12 +549,16 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
                 structured_content=payload,
             )
 
-        proxy_client = session_mcp.proxy_client.proxy_mcp_client
+        proxy_client = wrapper.proxy_mcp_client
         try:
             run_res = await proxy_client.call_tool("run_code_cell", {"cellId": cell_id})
             output_text = _truncate(_extract_tool_text(run_res), MAX_OUTPUT_CHARS)
             snapshot = await build_status_snapshot(
-                session_mcp, include_cells=True, include_outputs=True
+                session_mcp,
+                include_cells=True,
+                include_outputs=True,
+                registry=registry,
+                session_id=session_id,
             )
             payload = {
                 "ok": True,
@@ -460,7 +576,11 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
             )
         except Exception as exc:
             snapshot = await build_status_snapshot(
-                session_mcp, include_cells=True, include_outputs=True
+                session_mcp,
+                include_cells=True,
+                include_outputs=True,
+                registry=registry,
+                session_id=session_id,
             )
             err = f"Failed to run cell {cell_id}: {exc}"
             return ToolResult(
@@ -473,17 +593,26 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         description="Insert and execute a !nvidia-smi cell in Colab to check GPU status.",
         meta=APP_ONLY_META,
     )
-    async def colab_panel_check_gpu() -> ToolResult:
+    async def colab_panel_check_gpu(session_id: str | None = None) -> ToolResult:
+        try:
+            _, wrapper = _resolve_panel_target(session_id)
+        except Exception as exc:
+            wrapper = None
+            resolve_err = str(exc)
+        else:
+            resolve_err = None
+
         if (
-            session_mcp is None
-            or session_mcp.proxy_client is None
-            or not session_mcp.proxy_client.is_connected()
-            or session_mcp.proxy_client.proxy_mcp_client is None
+            wrapper is None
+            or not wrapper.is_connected()
+            or wrapper.proxy_mcp_client is None
         ):
-            snapshot = await build_status_snapshot(session_mcp)
+            snapshot = await build_status_snapshot(
+                session_mcp, registry=registry, session_id=session_id
+            )
             payload = {
                 "ok": False,
-                "error": "Colab not connected (503)",
+                "error": resolve_err or "Colab not connected (503)",
                 "state": snapshot,
             }
             return ToolResult(
@@ -491,7 +620,7 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
                 structured_content=payload,
             )
 
-        proxy_client = session_mcp.proxy_client.proxy_mcp_client
+        proxy_client = wrapper.proxy_mcp_client
         try:
             pre_res = await proxy_client.call_tool(
                 "get_cells", {"includeOutputs": False}
@@ -518,7 +647,11 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
 
             if not cell_id:
                 snapshot = await build_status_snapshot(
-                    session_mcp, include_cells=True, include_outputs=True
+                    session_mcp,
+                    include_cells=True,
+                    include_outputs=True,
+                    registry=registry,
+                    session_id=session_id,
                 )
                 err = "Created GPU check cell, but could not resolve new cell ID."
                 return ToolResult(
@@ -529,7 +662,11 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
             run_res = await proxy_client.call_tool("run_code_cell", {"cellId": cell_id})
             gpu_output = _truncate(_extract_tool_text(run_res), MAX_OUTPUT_CHARS)
             snapshot = await build_status_snapshot(
-                session_mcp, include_cells=True, include_outputs=True
+                session_mcp,
+                include_cells=True,
+                include_outputs=True,
+                registry=registry,
+                session_id=session_id,
             )
             payload = {
                 "ok": True,
@@ -548,7 +685,11 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
             )
         except Exception as exc:
             snapshot = await build_status_snapshot(
-                session_mcp, include_cells=True, include_outputs=True
+                session_mcp,
+                include_cells=True,
+                include_outputs=True,
+                registry=registry,
+                session_id=session_id,
             )
             err = f"Failed to check GPU: {exc}"
             return ToolResult(

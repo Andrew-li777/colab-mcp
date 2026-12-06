@@ -232,3 +232,61 @@ class TestFileToolsAndNotebookSync:
                 "add_code_cell",
                 {"cellIndex": 1, "language": "python", "code": "x = 42\nprint(x)"},
             ) in called
+
+    @pytest.mark.asyncio
+    async def test_headless_upload_download_and_list_files(self, monkeypatch):
+        from colab_mcp import runtime
+
+        with tempfile.TemporaryDirectory() as allowed_dir:
+            monkeypatch.setenv(files.ALLOWED_DIRS_ENV, allowed_dir)
+            src_file = Path(allowed_dir) / "weights.bin"
+            raw = b"headless-tensor-bytes" * 40
+            src_file.write_bytes(raw)
+            expected_sha = hashlib.sha256(raw).hexdigest()
+
+            fake_api = Mock(spec=runtime.ColabApiClient)
+            fake_api.runtime_upload_bytes = Mock(
+                return_value={"size": len(raw), "sha256": expected_sha}
+            )
+            fake_api.runtime_download_bytes = Mock(return_value=raw)
+            fake_api.runtime_list_files = Mock(
+                return_value=[
+                    {"name": "weights.bin", "path": "/content/weights.bin", "type": "file", "size": len(raw)}
+                ]
+            )
+
+            m = FastMCP("HeadlessFilesTest")
+            files.register_file_tools(m, None, api_client=fake_api)
+
+            async with Client(m) as client:
+                up = await client.call_tool(
+                    "upload_local_file",
+                    {
+                        "local_path": str(src_file),
+                        "remote_path": "/content/weights.bin",
+                        "runtime_name": "runtimes/rt-1",
+                    },
+                )
+                assert up.structured_content["ok"] is True
+                assert up.structured_content["mode"] == "headless"
+                assert up.structured_content["sha256"] == expected_sha
+
+                ls = await client.call_tool(
+                    "list_colab_files",
+                    {"remote_dir": "/content", "runtime_name": "runtimes/rt-1"},
+                )
+                assert ls.structured_content["ok"] is True
+                assert ls.structured_content["files"][0]["path"] == "/content/weights.bin"
+
+                dest = Path(allowed_dir) / "back.bin"
+                dl = await client.call_tool(
+                    "download_colab_file",
+                    {
+                        "remote_path": "/content/weights.bin",
+                        "local_path": str(dest),
+                        "runtime_name": "runtimes/rt-1",
+                    },
+                )
+                assert dl.structured_content["ok"] is True
+                assert dl.structured_content["mode"] == "headless"
+                assert dest.read_bytes() == raw

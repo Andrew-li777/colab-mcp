@@ -14,16 +14,45 @@ interface CellPreview {
   output_preview: string;
 }
 
+interface BrowserSessionSummary {
+  session_id: string;
+  label: string;
+  notebook_url: string;
+  connected: boolean;
+  status_code: number;
+  status: string;
+  ws_host: string;
+  ws_port: number | null;
+  is_active: boolean;
+  is_primary: boolean;
+}
+
 interface StatusSnapshot {
   status_code: number;
   status: string;
   connected: boolean;
+  session_id?: string;
+  active_session_id?: string;
+  browser_sessions?: BrowserSessionSummary[];
+  allowed_dirs?: string[];
   ws_host?: string;
   ws_port?: number | null;
   cell_count?: number | null;
   unlocked_tools?: string[];
   cells?: CellPreview[];
   warning?: string;
+}
+
+interface RemoteFileEntry {
+  name: string;
+  path: string;
+  type: string;
+  size?: number | null;
+  last_modified?: string | null;
+}
+
+interface CloudSessionEntry {
+  name: string;
 }
 
 interface ActionResponse {
@@ -35,6 +64,22 @@ interface ActionResponse {
   cell_id?: string;
   manual_token?: string;
   notebook_url?: string;
+  session_id?: string;
+  active_session_id?: string;
+  local_path?: string;
+  remote_path?: string;
+  size?: number;
+  sha256?: string;
+  cell_count?: number;
+  inserted_cells?: number;
+  files?: RemoteFileEntry[];
+  session?: string;
+  execution_id?: string;
+  text?: string;
+  stdout?: string;
+  stderr?: string;
+  result?: unknown;
+  execution_error?: unknown;
   data?: Record<string, unknown>;
   state?: StatusSnapshot;
   jobs?: JobInfo[];
@@ -216,6 +261,27 @@ let cloudSubscriptionTier: string | null = null;
 let cloudAuthRemediation: string | null = null;
 let jobsList: JobInfo[] = [];
 let selectedJobLog: { name: string; status: string; exit_code?: number | null; tail: string } | null = null;
+let jobNameInput = '';
+let jobCommandInput = '';
+let jobCwdInput = '/content';
+
+let selectedHeadlessRuntime = '';
+let headlessSessions: CloudSessionEntry[] = [];
+let selectedHeadlessSession = '';
+let headlessCodeInput = '!nvidia-smi\nimport torch\nprint("CUDA:", torch.cuda.is_available())';
+let headlessExecOutput: { ok: boolean; session?: string | null; text: string } | null = null;
+
+let targetChannel = 'browser';
+let filesTab: 'transfer' | 'browse' | 'ipynb' = 'transfer';
+let transferLocalPath = 'D:\\project\\gemini\\colab-mcp\\';
+let transferRemotePath = '/content/';
+let transferOverwrite = false;
+let browseDirPath = '/content';
+let remoteFilesList: RemoteFileEntry[] = [];
+let ipynbLocalPath = 'D:\\project\\gemini\\colab-mcp\\notebook.ipynb';
+let ipynbIncludeOutputs = true;
+let ipynbReplaceExisting = false;
+
 let bannerState: { kind: 'info' | 'error'; text: string } | null = null;
 let busyAction: string | null = null;
 let lastUpdated = '';
@@ -414,6 +480,7 @@ function render(): void {
       : '未监听';
   const metaItems: Array<[string, string]> = [
     ['WebSocket 端口', wsEndpoint],
+    ['活跃会话', state?.active_session_id ?? 'default'],
     ['单元格数', state?.cell_count != null ? String(state.cell_count) : '-'],
     ['已解锁工具', String(state?.unlocked_tools?.length ?? 0)],
   ];
@@ -424,6 +491,50 @@ function render(): void {
     metaGrid.appendChild(item);
   }
   headerCard.appendChild(metaGrid);
+
+  const browserSessions = state?.browser_sessions ?? [];
+  if (browserSessions.length > 0) {
+    const strip = el('div', 'session-strip');
+    for (const sess of browserSessions) {
+      const wrap = el('div', sess.is_active ? 'session-pill-wrap active' : 'session-pill-wrap');
+      const btn = el('button', 'session-pill-btn');
+      btn.type = 'button';
+      btn.disabled = isBusy;
+      const dot = el('span', sess.connected ? 'dot ok' : 'dot warn');
+      btn.appendChild(dot);
+      btn.appendChild(document.createTextNode(`${sess.session_id}${sess.ws_port ? ` :${sess.ws_port}` : ''}`));
+      btn.addEventListener('click', () => {
+        if (!sess.is_active) {
+          void handleSwitchBrowserSession(sess.session_id);
+        }
+      });
+      wrap.appendChild(btn);
+
+      if (!sess.is_primary) {
+        const closeBtn = el('button', 'session-pill-close', '×');
+        closeBtn.type = 'button';
+        closeBtn.title = `关闭会话 ${sess.session_id}`;
+        closeBtn.disabled = isBusy;
+        closeBtn.addEventListener('click', () => {
+          void handleCloseBrowserSession(sess.session_id);
+        });
+        wrap.appendChild(closeBtn);
+      }
+      strip.appendChild(wrap);
+    }
+    const addSessBtn = el(
+      'button',
+      'btn btn-sm',
+      busyAction === 'sess-open' ? '新建中...' : '+ 新建标签会话',
+    );
+    addSessBtn.type = 'button';
+    addSessBtn.disabled = isBusy;
+    addSessBtn.addEventListener('click', () => {
+      void handleOpenNewBrowserSession();
+    });
+    strip.appendChild(addSessBtn);
+    headerCard.appendChild(strip);
+  }
 
   // Optional Notebook URL input
   const urlRow = el('div', 'input-row');
@@ -725,6 +836,9 @@ function render(): void {
   }
 
   if (cloudRuntimes.length > 0) {
+    if (!selectedHeadlessRuntime || !cloudRuntimes.some((r) => r.name === selectedHeadlessRuntime)) {
+      selectedHeadlessRuntime = cloudRuntimes[0].name;
+    }
     const rtList = el('div', 'items-list');
     rtList.style.marginTop = '8px';
     for (const rt of cloudRuntimes) {
@@ -752,32 +866,498 @@ function render(): void {
       rtList.appendChild(item);
     }
     cloudCard.appendChild(rtList);
+
+    // Headless Direct Cloud Jupyter Console (#1)
+    const headlessPanel = el('div', 'sub-panel');
+    const hHeader = el('div', 'section-header');
+    hHeader.style.marginBottom = '0';
+    hHeader.appendChild(el('h3', 'section-title', '无头直连云端内核（免浏览器 · 关标签不断）'));
+    headlessPanel.appendChild(hHeader);
+
+    const hSelectors = el('div', 'input-row');
+    hSelectors.style.marginTop = '0';
+    const rtSel = el('select', 'select-input');
+    rtSel.disabled = isBusy;
+    for (const rt of cloudRuntimes) {
+      const opt = el(
+        'option',
+        undefined,
+        `${rt.runtimeSpec?.accelerator ?? 'RUNTIME'} (${rt.name.split('/').pop()})`,
+      );
+      opt.value = rt.name;
+      if (rt.name === selectedHeadlessRuntime) opt.selected = true;
+      rtSel.appendChild(opt);
+    }
+    rtSel.addEventListener('change', () => {
+      selectedHeadlessRuntime = rtSel.value;
+      selectedHeadlessSession = '';
+      headlessSessions = [];
+      render();
+    });
+    hSelectors.appendChild(rtSel);
+
+    const sessSel = el('select', 'select-input');
+    sessSel.disabled = isBusy;
+    const autoOpt = el('option', undefined, '自动新建 Session');
+    autoOpt.value = '';
+    if (!selectedHeadlessSession) autoOpt.selected = true;
+    sessSel.appendChild(autoOpt);
+    for (const s of headlessSessions) {
+      const opt = el('option', undefined, s.name.split('/sessions/').pop() ?? s.name);
+      opt.value = s.name;
+      if (s.name === selectedHeadlessSession) opt.selected = true;
+      sessSel.appendChild(opt);
+    }
+    sessSel.addEventListener('change', () => {
+      selectedHeadlessSession = sessSel.value;
+      render();
+    });
+    hSelectors.appendChild(sessSel);
+    headlessPanel.appendChild(hSelectors);
+
+    const hSessBtns = el('div', 'actions-row');
+    hSessBtns.style.marginTop = '0';
+    const listSessBtn = el(
+      'button',
+      'btn btn-sm',
+      busyAction === 'headless-sess-list' ? '查询中...' : '刷新 Session',
+    );
+    listSessBtn.type = 'button';
+    listSessBtn.disabled = isBusy;
+    listSessBtn.addEventListener('click', () => {
+      void handleListHeadlessSessions();
+    });
+    hSessBtns.appendChild(listSessBtn);
+
+    const newSessBtn = el(
+      'button',
+      'btn btn-sm',
+      busyAction === 'headless-sess-create' ? '创建中...' : '新建 Session',
+    );
+    newSessBtn.type = 'button';
+    newSessBtn.disabled = isBusy;
+    newSessBtn.addEventListener('click', () => {
+      void handleCreateHeadlessSession();
+    });
+    hSessBtns.appendChild(newSessBtn);
+
+    if (selectedHeadlessSession) {
+      const delSessBtn = el('button', 'btn btn-sm btn-danger', '关闭当前 Session');
+      delSessBtn.type = 'button';
+      delSessBtn.disabled = isBusy;
+      delSessBtn.addEventListener('click', () => {
+        void handleDeleteHeadlessSession(selectedHeadlessSession);
+      });
+      hSessBtns.appendChild(delSessBtn);
+    }
+    headlessPanel.appendChild(hSessBtns);
+
+    const codeTa = el('textarea', 'textarea-input');
+    codeTa.value = headlessCodeInput;
+    codeTa.placeholder = '输入要在云端 Runtime 无头执行的 Python / !shell 代码...';
+    codeTa.disabled = isBusy;
+    codeTa.addEventListener('input', () => {
+      headlessCodeInput = codeTa.value;
+    });
+    headlessPanel.appendChild(codeTa);
+
+    const hExecRow = el('div', 'actions-row');
+    hExecRow.style.marginTop = '0';
+    const runHeadlessBtn = el(
+      'button',
+      'btn btn-primary btn-sm',
+      busyAction === 'headless-exec' ? '云端执行中...' : '无头执行代码',
+    );
+    runHeadlessBtn.type = 'button';
+    runHeadlessBtn.disabled = isBusy;
+    runHeadlessBtn.addEventListener('click', () => {
+      void handleExecuteHeadlessCode(headlessCodeInput);
+    });
+    hExecRow.appendChild(runHeadlessBtn);
+
+    const hGpuBtn = el('button', 'btn btn-sm', '云端 nvidia-smi');
+    hGpuBtn.type = 'button';
+    hGpuBtn.disabled = isBusy;
+    hGpuBtn.addEventListener('click', () => {
+      void handleExecuteHeadlessCode('!nvidia-smi');
+    });
+    hExecRow.appendChild(hGpuBtn);
+    headlessPanel.appendChild(hExecRow);
+
+    if (headlessExecOutput) {
+      const outBox = el('div', 'token-box');
+      outBox.style.marginTop = '2px';
+      outBox.appendChild(
+        el(
+          'div',
+          'muted',
+          `执行结果${headlessExecOutput.session ? ` (${headlessExecOutput.session.split('/sessions/').pop()})` : ''}:`,
+        ),
+      );
+      outBox.appendChild(el('pre', 'output-pre', headlessExecOutput.text || '(无输出)'));
+      headlessPanel.appendChild(outBox);
+    }
+    cloudCard.appendChild(headlessPanel);
   }
   root.appendChild(cloudCard);
 
-  // 5. Background Jobs Card
+  // Sync targetChannel if previous runtime disappeared
+  if (targetChannel !== 'browser' && !cloudRuntimes.some((r) => r.name === targetChannel)) {
+    targetChannel = 'browser';
+  }
+  const activeRuntimeTarget = targetChannel === 'browser' ? null : targetChannel;
+  const channelReady = activeRuntimeTarget !== null || connected;
+
+  // 5. Files, Directory Browser & .ipynb Sync Card (#6)
+  const filesCard = el('section', 'card');
+  const filesHeader = el('div', 'section-header');
+  filesHeader.appendChild(el('h2', 'section-title', '文件传输、云端目录与 .ipynb 同步'));
+  const allowedDirsLabel = (state?.allowed_dirs && state.allowed_dirs.length > 0)
+    ? state.allowed_dirs.join('; ')
+    : '未配置 COLAB_MCP_ALLOWED_DIRS';
+  filesHeader.appendChild(el('span', 'muted', `本地白名单: ${allowedDirsLabel}`));
+  filesCard.appendChild(filesHeader);
+
+  const channelRow = el('div', 'input-row');
+  channelRow.style.marginTop = '0';
+  const chSelect = el('select', 'select-input select-full');
+  chSelect.disabled = isBusy;
+  const brOpt = el(
+    'option',
+    undefined,
+    `浏览器会话 (${state?.active_session_id ?? 'default'} · ${connected ? '200 已连接' : '503 未连接'} · 上限 20MB)`,
+  );
+  brOpt.value = 'browser';
+  if (targetChannel === 'browser') brOpt.selected = true;
+  chSelect.appendChild(brOpt);
+  for (const rt of cloudRuntimes) {
+    const rtOpt = el(
+      'option',
+      undefined,
+      `无头云端直传 HTTP (${rt.runtimeSpec?.accelerator ?? 'RUNTIME'} · ${rt.name.split('/').pop()} · 免浏览器/100MB)`,
+    );
+    rtOpt.value = rt.name;
+    if (targetChannel === rt.name) rtOpt.selected = true;
+    chSelect.appendChild(rtOpt);
+  }
+  chSelect.addEventListener('change', () => {
+    targetChannel = chSelect.value;
+    render();
+  });
+  channelRow.appendChild(chSelect);
+  filesCard.appendChild(channelRow);
+
+  const tabBar = el('div', 'tab-bar');
+  for (const [tabKey, tabTitle] of [
+    ['transfer', '上传 / 下载'],
+    ['browse', '云端目录 (/content)'],
+    ['ipynb', '.ipynb 同步'],
+  ] as const) {
+    const tBtn = el('button', filesTab === tabKey ? 'tab-btn active' : 'tab-btn', tabTitle);
+    tBtn.type = 'button';
+    tBtn.disabled = isBusy;
+    tBtn.addEventListener('click', () => {
+      filesTab = tabKey;
+      render();
+    });
+    tabBar.appendChild(tBtn);
+  }
+  filesCard.appendChild(tabBar);
+
+  if (filesTab === 'transfer') {
+    const r1 = el('div', 'input-row');
+    const localIn = el('input', 'text-input');
+    localIn.type = 'text';
+    localIn.value = transferLocalPath;
+    localIn.placeholder = '本地文件路径（须在白名单目录内）';
+    localIn.disabled = isBusy;
+    localIn.addEventListener('input', () => {
+      transferLocalPath = localIn.value;
+    });
+    r1.appendChild(localIn);
+
+    const remoteIn = el('input', 'text-input');
+    remoteIn.type = 'text';
+    remoteIn.value = transferRemotePath;
+    remoteIn.placeholder = '云端 /content/... 路径（上传留空用原文件名）';
+    remoteIn.disabled = isBusy;
+    remoteIn.addEventListener('input', () => {
+      transferRemotePath = remoteIn.value;
+    });
+    r1.appendChild(remoteIn);
+    filesCard.appendChild(r1);
+
+    const cbRow = el('div', 'checkbox-row');
+    const ovLabel = el('label', 'checkbox-label');
+    const ovCb = document.createElement('input');
+    ovCb.type = 'checkbox';
+    ovCb.checked = transferOverwrite;
+    ovCb.disabled = isBusy;
+    ovCb.addEventListener('change', () => {
+      transferOverwrite = ovCb.checked;
+    });
+    ovLabel.appendChild(ovCb);
+    ovLabel.appendChild(document.createTextNode('允许覆盖同名文件'));
+    cbRow.appendChild(ovLabel);
+    filesCard.appendChild(cbRow);
+
+    const tBtns = el('div', 'actions-row');
+    const upBtn = el(
+      'button',
+      'btn btn-primary btn-sm',
+      busyAction === 'file-upload' ? '上传中...' : '上传到 Colab',
+    );
+    upBtn.type = 'button';
+    upBtn.disabled = isBusy || !channelReady;
+    upBtn.addEventListener('click', () => {
+      void handleUploadFile(activeRuntimeTarget);
+    });
+    tBtns.appendChild(upBtn);
+
+    const dlBtn = el(
+      'button',
+      'btn btn-sm',
+      busyAction === 'file-download' ? '下载中...' : '从 Colab 下载',
+    );
+    dlBtn.type = 'button';
+    dlBtn.disabled = isBusy || !channelReady;
+    dlBtn.addEventListener('click', () => {
+      void handleDownloadFile(activeRuntimeTarget);
+    });
+    tBtns.appendChild(dlBtn);
+    filesCard.appendChild(tBtns);
+  } else if (filesTab === 'browse') {
+    const bRow = el('div', 'input-row');
+    const dirIn = el('input', 'text-input');
+    dirIn.type = 'text';
+    dirIn.value = browseDirPath;
+    dirIn.placeholder = '/content';
+    dirIn.disabled = isBusy;
+    dirIn.addEventListener('input', () => {
+      browseDirPath = dirIn.value;
+    });
+    bRow.appendChild(dirIn);
+
+    const upDirBtn = el('button', 'btn btn-sm', '上一级');
+    upDirBtn.type = 'button';
+    upDirBtn.disabled = isBusy || !channelReady || browseDirPath.trim() === '/content';
+    upDirBtn.addEventListener('click', () => {
+      const parts = browseDirPath.replace(/\/+$/, '').split('/').filter(Boolean);
+      if (parts.length > 1) {
+        parts.pop();
+        browseDirPath = '/' + parts.join('/');
+      } else {
+        browseDirPath = '/content';
+      }
+      void handleListRemoteFiles(activeRuntimeTarget);
+    });
+    bRow.appendChild(upDirBtn);
+
+    const listDirBtn = el(
+      'button',
+      'btn btn-primary btn-sm',
+      busyAction === 'file-list' ? '读取中...' : '刷新目录',
+    );
+    listDirBtn.type = 'button';
+    listDirBtn.disabled = isBusy || !channelReady;
+    listDirBtn.addEventListener('click', () => {
+      void handleListRemoteFiles(activeRuntimeTarget);
+    });
+    bRow.appendChild(listDirBtn);
+    filesCard.appendChild(bRow);
+
+    if (!channelReady) {
+      const empty = el('div', 'empty-state', '请先连接浏览器会话或切换目标通道到已创建的云端 Runtime。');
+      empty.style.marginTop = '8px';
+      filesCard.appendChild(empty);
+    } else if (remoteFilesList.length === 0) {
+      const empty = el('div', 'empty-state', '点击「刷新目录」查看 /content 下文件列表。');
+      empty.style.marginTop = '8px';
+      filesCard.appendChild(empty);
+    } else {
+      const fList = el('div', 'items-list');
+      fList.style.marginTop = '8px';
+      for (const entry of remoteFilesList) {
+        const row = el('div', 'file-row');
+        const main = el('div', 'file-row-main');
+        main.appendChild(el('span', 'pill-tag', entry.type === 'directory' ? 'DIR' : 'FILE'));
+        main.appendChild(el('span', 'file-row-name', entry.name));
+        if (entry.size != null) {
+          main.appendChild(el('span', 'muted', formatBytes(entry.size)));
+        }
+        row.appendChild(main);
+
+        const rowBtn = el('button', 'btn btn-sm', entry.type === 'directory' ? '进入' : '选中下载');
+        rowBtn.type = 'button';
+        rowBtn.disabled = isBusy;
+        rowBtn.addEventListener('click', () => {
+          if (entry.type === 'directory') {
+            browseDirPath = entry.path;
+            void handleListRemoteFiles(activeRuntimeTarget);
+          } else {
+            transferRemotePath = entry.path;
+            filesTab = 'transfer';
+            render();
+          }
+        });
+        row.appendChild(rowBtn);
+        fList.appendChild(row);
+      }
+      filesCard.appendChild(fList);
+    }
+  } else {
+    const nbRow = el('div', 'input-row');
+    const nbIn = el('input', 'text-input');
+    nbIn.type = 'text';
+    nbIn.value = ipynbLocalPath;
+    nbIn.placeholder = '本地 .ipynb 路径（须在白名单目录内）';
+    nbIn.disabled = isBusy;
+    nbIn.addEventListener('input', () => {
+      ipynbLocalPath = nbIn.value;
+    });
+    nbRow.appendChild(nbIn);
+    filesCard.appendChild(nbRow);
+
+    const nbOpts = el('div', 'checkbox-row');
+    const outLabel = el('label', 'checkbox-label');
+    const outCb = document.createElement('input');
+    outCb.type = 'checkbox';
+    outCb.checked = ipynbIncludeOutputs;
+    outCb.disabled = isBusy;
+    outCb.addEventListener('change', () => {
+      ipynbIncludeOutputs = outCb.checked;
+    });
+    outLabel.appendChild(outCb);
+    outLabel.appendChild(document.createTextNode('导出包含单元格输出'));
+    nbOpts.appendChild(outLabel);
+
+    const repLabel = el('label', 'checkbox-label');
+    const repCb = document.createElement('input');
+    repCb.type = 'checkbox';
+    repCb.checked = ipynbReplaceExisting;
+    repCb.disabled = isBusy;
+    repCb.addEventListener('change', () => {
+      ipynbReplaceExisting = repCb.checked;
+    });
+    repLabel.appendChild(repCb);
+    repLabel.appendChild(document.createTextNode('导入时替换现有单元格'));
+    nbOpts.appendChild(repLabel);
+    filesCard.appendChild(nbOpts);
+
+    const nbBtns = el('div', 'actions-row');
+    const syncBtn = el(
+      'button',
+      'btn btn-primary btn-sm',
+      busyAction === 'nb-sync' ? '导出中...' : '导出云端 → 本地 .ipynb',
+    );
+    syncBtn.type = 'button';
+    syncBtn.disabled = isBusy || !connected;
+    syncBtn.addEventListener('click', () => {
+      void handleSyncNotebookToLocal();
+    });
+    nbBtns.appendChild(syncBtn);
+
+    const loadNbBtn = el(
+      'button',
+      'btn btn-sm',
+      busyAction === 'nb-load' ? '导入中...' : '导入本地 .ipynb → 云端',
+    );
+    loadNbBtn.type = 'button';
+    loadNbBtn.disabled = isBusy || !connected;
+    loadNbBtn.addEventListener('click', () => {
+      void handleLoadLocalNotebook();
+    });
+    nbBtns.appendChild(loadNbBtn);
+    filesCard.appendChild(nbBtns);
+    if (!connected) {
+      const nbHint = el('div', 'spec-detail-note', '提示：.ipynb 单元格同步需先连接一个浏览器 Notebook 会话。');
+      nbHint.style.marginTop = '6px';
+      filesCard.appendChild(nbHint);
+    }
+  }
+  root.appendChild(filesCard);
+
+  // 6. Background Jobs Card
   const jobsCard = el('section', 'card');
   const jobsHeader = el('div', 'section-header');
-  jobsHeader.appendChild(el('h2', 'section-title', `后台任务 (${jobsList.length})`));
+  jobsHeader.appendChild(
+    el(
+      'h2',
+      'section-title',
+      `后台任务 (${jobsList.length})${activeRuntimeTarget ? ` · 云端 ${activeRuntimeTarget.split('/').pop()}` : ''}`,
+    ),
+  );
   const refreshJobsBtn = el(
     'button',
     'btn btn-sm',
     busyAction === 'jobs-list' ? '刷新中...' : '刷新任务',
   );
   refreshJobsBtn.type = 'button';
-  refreshJobsBtn.disabled = isBusy || !connected;
+  refreshJobsBtn.disabled = isBusy || !channelReady;
   refreshJobsBtn.addEventListener('click', () => {
-    void handleListJobs();
+    void handleListJobs(activeRuntimeTarget);
   });
   jobsHeader.appendChild(refreshJobsBtn);
   jobsCard.appendChild(jobsHeader);
 
-  if (!connected) {
-    jobsCard.appendChild(el('div', 'empty-state', '连接 Colab 后可查看或停止后台训练任务。'));
+  const jobLaunchRow = el('div', 'input-row');
+  jobLaunchRow.style.marginTop = '0';
+  const jNameIn = el('input', 'text-input');
+  jNameIn.type = 'text';
+  jNameIn.value = jobNameInput;
+  jNameIn.placeholder = '任务名（如 train-1）';
+  jNameIn.disabled = isBusy;
+  jNameIn.addEventListener('input', () => {
+    jobNameInput = jNameIn.value;
+  });
+  jobLaunchRow.appendChild(jNameIn);
+
+  const jCwdIn = el('input', 'text-input');
+  jCwdIn.type = 'text';
+  jCwdIn.value = jobCwdInput;
+  jCwdIn.placeholder = '工作目录（默认 /content）';
+  jCwdIn.disabled = isBusy;
+  jCwdIn.addEventListener('input', () => {
+    jobCwdInput = jCwdIn.value;
+  });
+  jobLaunchRow.appendChild(jCwdIn);
+  jobsCard.appendChild(jobLaunchRow);
+
+  const jobCmdRow = el('div', 'input-row');
+  const jCmdIn = el('input', 'text-input');
+  jCmdIn.type = 'text';
+  jCmdIn.value = jobCommandInput;
+  jCmdIn.placeholder = '后台 Shell 命令（如 python3 train.py --epochs 10）';
+  jCmdIn.disabled = isBusy;
+  jCmdIn.addEventListener('input', () => {
+    jobCommandInput = jCmdIn.value;
+  });
+  jobCmdRow.appendChild(jCmdIn);
+
+  const startJobBtn = el(
+    'button',
+    'btn btn-primary btn-sm',
+    busyAction === 'jobs-start' ? '启动中...' : '启动后台任务',
+  );
+  startJobBtn.type = 'button';
+  startJobBtn.disabled = isBusy || !channelReady;
+  startJobBtn.addEventListener('click', () => {
+    void handleStartJob(activeRuntimeTarget);
+  });
+  jobCmdRow.appendChild(startJobBtn);
+  jobsCard.appendChild(jobCmdRow);
+
+  if (!channelReady) {
+    const empty = el('div', 'empty-state', '连接浏览器会话或选择云端 Runtime 通道后，可无阻塞启动并追踪后台任务。');
+    empty.style.marginTop = '8px';
+    jobsCard.appendChild(empty);
   } else if (jobsList.length === 0) {
-    jobsCard.appendChild(el('div', 'empty-state', '暂无后台任务（可通过 /colab 启动长任务）。'));
+    const empty = el('div', 'empty-state', '暂无后台任务（可在上方启动，或通过 /colab 启动长任务）。');
+    empty.style.marginTop = '8px';
+    jobsCard.appendChild(empty);
   } else {
     const jList = el('div', 'items-list');
+    jList.style.marginTop = '8px';
     for (const job of jobsList) {
       const item = el('div', 'item-card');
       const top = el('div', 'cell-top');
@@ -798,7 +1378,7 @@ function render(): void {
       logBtn.type = 'button';
       logBtn.disabled = isBusy;
       logBtn.addEventListener('click', () => {
-        void handlePollJob(job.name);
+        void handlePollJob(job.name, activeRuntimeTarget);
       });
       acts.appendChild(logBtn);
 
@@ -807,7 +1387,7 @@ function render(): void {
         stopBtn.type = 'button';
         stopBtn.disabled = isBusy;
         stopBtn.addEventListener('click', () => {
-          void handleStopJob(job.name);
+          void handleStopJob(job.name, activeRuntimeTarget);
         });
         acts.appendChild(stopBtn);
       }
@@ -1155,12 +1735,507 @@ async function handleDeleteCloudRuntime(name: string): Promise<void> {
   }
 }
 
-async function handleListJobs(): Promise<void> {
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function handleSwitchBrowserSession(sessionId: string): Promise<void> {
+  busyAction = `sess-switch:${sessionId}`;
+  bannerState = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'switch_colab_browser_session',
+      arguments: { session_id: sessionId },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '切换会话失败' };
+    } else {
+      const stateRes = await app.callServerTool({
+        name: 'colab_panel_get_state',
+        arguments: {},
+      });
+      if (isStatusSnapshot(stateRes.structuredContent)) {
+        currentState = stateRes.structuredContent;
+        lastUpdated = nowTimeLabel();
+      }
+      bannerState = { kind: 'info', text: `已切换到浏览器会话 ${sessionId}。` };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `切换异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleOpenNewBrowserSession(): Promise<void> {
+  busyAction = 'sess-open';
+  const trimmedUrl = notebookUrlInput.trim();
+  bannerState = { kind: 'info', text: '正在创建新浏览器会话并等待 Colab 握手（最长 60 秒）...' };
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      activate: true,
+      open_browser: true,
+    };
+    if (trimmedUrl) args.notebook_url = trimmedUrl;
+    const res = await app.callServerTool(
+      { name: 'open_colab_browser_session', arguments: args },
+      { timeout: 75000 },
+    );
+    const payload = res.structuredContent as ActionResponse | undefined;
+    const stateRes = await app.callServerTool({
+      name: 'colab_panel_get_state',
+      arguments: {},
+    });
+    if (isStatusSnapshot(stateRes.structuredContent)) {
+      currentState = stateRes.structuredContent;
+      lastUpdated = nowTimeLabel();
+    }
+    if (res.isError || payload?.ok === false) {
+      bannerState = {
+        kind: 'error',
+        text: payload?.error || extractTextContent(res) || '新建浏览器会话未完成连接',
+      };
+    } else {
+      bannerState = {
+        kind: 'info',
+        text: `已连接并切换到新会话 ${payload?.session_id ?? ''}。`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `新建会话异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleCloseBrowserSession(sessionId: string): Promise<void> {
+  busyAction = `sess-close:${sessionId}`;
+  bannerState = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'close_colab_browser_session',
+      arguments: { session_id: sessionId },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '关闭会话失败' };
+    } else {
+      const stateRes = await app.callServerTool({
+        name: 'colab_panel_get_state',
+        arguments: {},
+      });
+      if (isStatusSnapshot(stateRes.structuredContent)) {
+        currentState = stateRes.structuredContent;
+        lastUpdated = nowTimeLabel();
+      }
+      bannerState = { kind: 'info', text: `已关闭会话 ${sessionId}。` };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `关闭会话异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleListHeadlessSessions(): Promise<void> {
+  if (!selectedHeadlessRuntime) return;
+  busyAction = 'headless-sess-list';
+  bannerState = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'list_colab_sessions',
+      arguments: { runtime_name: selectedHeadlessRuntime },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '查询云端 Session 失败' };
+    } else {
+      const rawList = (payload?.data as { sessions?: CloudSessionEntry[] } | undefined)?.sessions;
+      headlessSessions = Array.isArray(rawList) ? rawList : [];
+      if (
+        selectedHeadlessSession &&
+        !headlessSessions.some((s) => s.name === selectedHeadlessSession)
+      ) {
+        selectedHeadlessSession = headlessSessions[0]?.name ?? '';
+      }
+      bannerState = { kind: 'info', text: `已获取 ${headlessSessions.length} 个云端内核 Session。` };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `查询 Session 异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleCreateHeadlessSession(): Promise<void> {
+  if (!selectedHeadlessRuntime) return;
+  busyAction = 'headless-sess-create';
+  bannerState = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'create_colab_session',
+      arguments: { runtime_name: selectedHeadlessRuntime },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '创建云端 Session 失败' };
+    } else {
+      const createdName = (payload?.data as { name?: string } | undefined)?.name;
+      if (createdName) {
+        if (!headlessSessions.some((s) => s.name === createdName)) {
+          headlessSessions = [...headlessSessions, { name: createdName }];
+        }
+        selectedHeadlessSession = createdName;
+      }
+      bannerState = { kind: 'info', text: `已创建云端内核 Session。` };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `创建 Session 异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleDeleteHeadlessSession(sessionName: string): Promise<void> {
+  busyAction = 'headless-sess-del';
+  bannerState = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'delete_colab_session',
+      arguments: { session_name: sessionName },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '关闭 Session 失败' };
+    } else {
+      headlessSessions = headlessSessions.filter((s) => s.name !== sessionName);
+      if (selectedHeadlessSession === sessionName) {
+        selectedHeadlessSession = headlessSessions[0]?.name ?? '';
+      }
+      bannerState = { kind: 'info', text: '已关闭云端内核 Session。' };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `关闭 Session 异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleExecuteHeadlessCode(code: string): Promise<void> {
+  if (!selectedHeadlessRuntime && !selectedHeadlessSession) return;
+  if (!code.trim()) {
+    bannerState = { kind: 'error', text: '请输入要执行的代码。' };
+    render();
+    return;
+  }
+  busyAction = 'headless-exec';
+  bannerState = { kind: 'info', text: '正在云端 Jupyter 内核无头执行（无需浏览器）...' };
+  render();
+  try {
+    const args: Record<string, unknown> = { code, timeout_seconds: 120 };
+    if (selectedHeadlessSession) {
+      args.session_name = selectedHeadlessSession;
+    } else {
+      args.runtime_name = selectedHeadlessRuntime;
+    }
+    const res = await app.callServerTool(
+      { name: 'execute_colab_code', arguments: args },
+      { timeout: 140000 },
+    );
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (payload?.session) {
+      selectedHeadlessSession = payload.session;
+      if (!headlessSessions.some((s) => s.name === payload.session)) {
+        headlessSessions = [...headlessSessions, { name: payload.session }];
+      }
+    }
+    const outText = payload?.text || extractTextContent(res);
+    headlessExecOutput = {
+      ok: Boolean(payload?.ok ?? !res.isError),
+      session: payload?.session ?? selectedHeadlessSession,
+      text: outText || payload?.error || '(无输出)',
+    };
+    if (res.isError || payload?.ok === false) {
+      bannerState = {
+        kind: 'error',
+        text: payload?.error || '无头执行返回错误',
+      };
+    } else {
+      bannerState = { kind: 'info', text: '云端无头执行完成。' };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `无头执行异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleUploadFile(runtimeName: string | null): Promise<void> {
+  busyAction = 'file-upload';
+  bannerState = { kind: 'info', text: '正在校验 SHA-256 并上传文件到 Colab...' };
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      local_path: transferLocalPath.trim(),
+      overwrite: transferOverwrite,
+    };
+    if (transferRemotePath.trim()) args.remote_path = transferRemotePath.trim();
+    if (runtimeName) args.runtime_name = runtimeName;
+    const res = await app.callServerTool(
+      { name: 'upload_local_file', arguments: args },
+      { timeout: 120000 },
+    );
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = {
+        kind: 'error',
+        text: payload?.error || extractTextContent(res) || '上传失败',
+      };
+    } else {
+      bannerState = {
+        kind: 'info',
+        text: `上传成功：${payload?.remote_path ?? ''} (${payload?.size ?? 0} bytes)`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `上传异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleDownloadFile(runtimeName: string | null): Promise<void> {
+  busyAction = 'file-download';
+  bannerState = { kind: 'info', text: '正在从 Colab 下载文件并校验 SHA-256...' };
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      remote_path: transferRemotePath.trim(),
+      local_path: transferLocalPath.trim(),
+      overwrite: transferOverwrite,
+    };
+    if (runtimeName) args.runtime_name = runtimeName;
+    const res = await app.callServerTool(
+      { name: 'download_colab_file', arguments: args },
+      { timeout: 120000 },
+    );
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = {
+        kind: 'error',
+        text: payload?.error || extractTextContent(res) || '下载失败',
+      };
+    } else {
+      bannerState = {
+        kind: 'info',
+        text: `下载成功：${payload?.local_path ?? ''} (${payload?.size ?? 0} bytes)`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `下载异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleListRemoteFiles(runtimeName: string | null): Promise<void> {
+  busyAction = 'file-list';
+  bannerState = null;
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      remote_dir: browseDirPath.trim() || '/content',
+    };
+    if (runtimeName) args.runtime_name = runtimeName;
+    const res = await app.callServerTool({ name: 'list_colab_files', arguments: args });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = {
+        kind: 'error',
+        text: payload?.error || extractTextContent(res) || '读取云端目录失败',
+      };
+    } else {
+      remoteFilesList = Array.isArray(payload?.files) ? payload.files : [];
+      bannerState = {
+        kind: 'info',
+        text: `目录 ${browseDirPath.trim() || '/content'} 共 ${remoteFilesList.length} 项。`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `读取目录异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleSyncNotebookToLocal(): Promise<void> {
+  busyAction = 'nb-sync';
+  bannerState = { kind: 'info', text: '正在导出当前 Notebook 为 .ipynb...' };
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'sync_notebook_to_local',
+      arguments: {
+        local_path: ipynbLocalPath.trim(),
+        include_outputs: ipynbIncludeOutputs,
+      },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '导出 .ipynb 失败' };
+    } else {
+      bannerState = {
+        kind: 'info',
+        text: `已导出 ${payload?.cell_count ?? 0} 个单元格至 ${payload?.local_path ?? ''}`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `导出异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleLoadLocalNotebook(): Promise<void> {
+  busyAction = 'nb-load';
+  bannerState = { kind: 'info', text: '正在导入本地 .ipynb 到 Colab...' };
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: 'load_local_notebook',
+      arguments: {
+        local_path: ipynbLocalPath.trim(),
+        replace_existing: ipynbReplaceExisting,
+      },
+    });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '导入 .ipynb 失败' };
+    } else {
+      const stateRes = await app.callServerTool({
+        name: 'colab_panel_get_state',
+        arguments: {},
+      });
+      if (isStatusSnapshot(stateRes.structuredContent)) {
+        currentState = stateRes.structuredContent;
+        lastUpdated = nowTimeLabel();
+      }
+      bannerState = {
+        kind: 'info',
+        text: `已导入 ${payload?.inserted_cells ?? 0} 个单元格到当前 Colab。`,
+      };
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `导入异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleStartJob(runtimeName: string | null): Promise<void> {
+  if (!jobNameInput.trim() || !jobCommandInput.trim()) {
+    bannerState = { kind: 'error', text: '请填写任务名与后台命令。' };
+    render();
+    return;
+  }
+  busyAction = 'jobs-start';
+  bannerState = { kind: 'info', text: `正在启动后台任务 ${jobNameInput.trim()}...` };
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      name: jobNameInput.trim(),
+      command: jobCommandInput.trim(),
+      cwd: jobCwdInput.trim() || '/content',
+    };
+    if (runtimeName) args.runtime_name = runtimeName;
+    const res = await app.callServerTool({ name: 'start_colab_job', arguments: args });
+    const payload = res.structuredContent as ActionResponse | undefined;
+    if (res.isError || payload?.ok === false) {
+      bannerState = { kind: 'error', text: payload?.error || '启动后台任务失败' };
+    } else {
+      bannerState = { kind: 'info', text: `后台任务 ${jobNameInput.trim()} 已启动。` };
+      const listArgs: Record<string, unknown> = {};
+      if (runtimeName) listArgs.runtime_name = runtimeName;
+      const listRes = await app.callServerTool({ name: 'list_colab_jobs', arguments: listArgs });
+      const listPayload = listRes.structuredContent as ActionResponse | undefined;
+      if (Array.isArray(listPayload?.jobs)) jobsList = listPayload.jobs;
+    }
+  } catch (err) {
+    bannerState = {
+      kind: 'error',
+      text: `启动任务异常: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    busyAction = null;
+    render();
+  }
+}
+
+async function handleListJobs(runtimeName: string | null): Promise<void> {
   busyAction = 'jobs-list';
   bannerState = null;
   render();
   try {
-    const res = await app.callServerTool({ name: 'list_colab_jobs', arguments: {} });
+    const args: Record<string, unknown> = {};
+    if (runtimeName) args.runtime_name = runtimeName;
+    const res = await app.callServerTool({ name: 'list_colab_jobs', arguments: args });
     const payload = res.structuredContent as ActionResponse | undefined;
     if (res.isError || payload?.ok === false) {
       bannerState = {
@@ -1181,14 +2256,16 @@ async function handleListJobs(): Promise<void> {
   }
 }
 
-async function handlePollJob(name: string): Promise<void> {
+async function handlePollJob(name: string, runtimeName: string | null): Promise<void> {
   busyAction = `job-poll:${name}`;
   bannerState = null;
   render();
   try {
+    const args: Record<string, unknown> = { name, tail_lines: 100 };
+    if (runtimeName) args.runtime_name = runtimeName;
     const res = await app.callServerTool({
       name: 'poll_colab_job',
-      arguments: { name, tail_lines: 100 },
+      arguments: args,
     });
     const payload = res.structuredContent as ActionResponse | undefined;
     if (res.isError || payload?.ok === false) {
@@ -1212,21 +2289,25 @@ async function handlePollJob(name: string): Promise<void> {
   }
 }
 
-async function handleStopJob(name: string): Promise<void> {
+async function handleStopJob(name: string, runtimeName: string | null): Promise<void> {
   busyAction = `job-stop:${name}`;
   bannerState = { kind: 'info', text: `正在停止任务 ${name}...` };
   render();
   try {
+    const args: Record<string, unknown> = { name, force: false };
+    if (runtimeName) args.runtime_name = runtimeName;
     const res = await app.callServerTool({
       name: 'stop_colab_job',
-      arguments: { name, force: false },
+      arguments: args,
     });
     const payload = res.structuredContent as ActionResponse | undefined;
     if (res.isError || payload?.ok === false) {
       bannerState = { kind: 'error', text: payload?.error || '停止任务失败' };
     } else {
       bannerState = { kind: 'info', text: `已向任务 ${name} 发送停止信号。` };
-      const listRes = await app.callServerTool({ name: 'list_colab_jobs', arguments: {} });
+      const listArgs: Record<string, unknown> = {};
+      if (runtimeName) listArgs.runtime_name = runtimeName;
+      const listRes = await app.callServerTool({ name: 'list_colab_jobs', arguments: listArgs });
       const listPayload = listRes.structuredContent as ActionResponse | undefined;
       if (Array.isArray(listPayload?.jobs)) jobsList = listPayload.jobs;
     }

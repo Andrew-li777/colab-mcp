@@ -35,6 +35,12 @@ class _FakeHttpResponse:
         self.text = text
         self.headers = headers or {}
 
+    def json(self):
+        return json.loads(self.text)
+
+    def close(self):
+        pass
+
 
 class TestRuntimeClient:
     def test_normalize_runtime_spec(self):
@@ -399,3 +405,272 @@ class TestRuntimeClient:
         assert specs[1]["eligible"] is True
         text_specs = json.loads(res.content[0].text)["runtimeSpecs"]
         assert [(s["key"]["accelerator"], s["key"]["shape"]) for s in text_specs] == order
+
+    @pytest.mark.asyncio
+    async def test_get_runtime_redacts_token_and_caches_internally(self):
+        fake_session = Mock()
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            del url, headers, timeout
+            if json["method"] == "initialize":
+                return _FakeHttpResponse(
+                    200,
+                    '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-06-18"}}',
+                )
+            if json["method"] == "notifications/initialized":
+                return _FakeHttpResponse(202, "")
+            if json["method"] == "tools/call":
+                assert json["params"]["name"] == "get_runtime"
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {
+                        "structuredContent": {
+                            "name": "runtimes/rt-42",
+                            "connectionInfo": {
+                                "url": "https://rt-42.colab.example/",
+                                "token": "secret-proxy-tok",
+                                "expireTime": "2099-01-01T00:00:00Z",
+                            },
+                        },
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+                return _FakeHttpResponse(200, globals()["json"].dumps(payload))
+            raise AssertionError(json["method"])
+
+        fake_session.post = Mock(side_effect=fake_post)
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            m = FastMCP("RuntimeGetTest")
+            runtime.register_runtime_tools(m, api_client=api)
+            async with Client(m) as client:
+                res = await client.call_tool("get_colab_runtime", {"name": "rt-42"})
+
+        assert res.structured_content["ok"] is True
+        assert "secret-proxy-tok" not in json.dumps(res.structured_content)
+        assert res.structured_content["data"]["connectionInfo"]["hasToken"] is True
+        url, tok = api.get_runtime_connection("runtimes/rt-42")
+        assert url == "https://rt-42.colab.example"
+        assert tok == "secret-proxy-tok"
+
+    @pytest.mark.asyncio
+    async def test_headless_session_and_execute_code_tools(self):
+        fake_session = Mock()
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            del url, headers, timeout
+            if json["method"] == "initialize":
+                return _FakeHttpResponse(
+                    200,
+                    '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-06-18"}}',
+                )
+            if json["method"] == "notifications/initialized":
+                return _FakeHttpResponse(202, "")
+            if json["method"] == "tools/call":
+                tool = json["params"]["name"]
+                args = json["params"]["arguments"]
+                if tool == "create_session":
+                    sc = {"name": f"{args['parent']}/sessions/s-1"}
+                elif tool == "list_sessions":
+                    sc = {"sessions": [{"name": f"{args['parent']}/sessions/s-1"}]}
+                elif tool == "delete_session":
+                    sc = {}
+                elif tool == "execute_code":
+                    assert "session" in args and "runtime" not in args
+                    assert "executionId" in args
+                    sc = {
+                        "session": args["session"],
+                        "stdout": "CUDA: True\n",
+                        "stderr": "",
+                        "result": "42",
+                        "outputTruncated": False,
+                    }
+                else:
+                    raise AssertionError(tool)
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {
+                        "structuredContent": sc,
+                        "content": [{"type": "text", "text": globals()["json"].dumps(sc)}],
+                    },
+                }
+                return _FakeHttpResponse(200, globals()["json"].dumps(payload))
+            raise AssertionError(json["method"])
+
+        fake_session.post = Mock(side_effect=fake_post)
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            m = FastMCP("HeadlessExecTest")
+            runtime.register_runtime_tools(m, api_client=api)
+            async with Client(m) as client:
+                c_res = await client.call_tool(
+                    "create_colab_session", {"runtime_name": "rt-1", "session_id": "s-1"}
+                )
+                assert c_res.structured_content["data"]["name"] == "runtimes/rt-1/sessions/s-1"
+
+                l_res = await client.call_tool("list_colab_sessions", {"runtime_name": "rt-1"})
+                assert len(l_res.structured_content["data"]["sessions"]) == 1
+
+                e_res = await client.call_tool(
+                    "execute_colab_code",
+                    {"code": "print('hi')", "session_name": "runtimes/rt-1/sessions/s-1"},
+                )
+                assert e_res.structured_content["ok"] is True
+                assert "CUDA: True" in e_res.structured_content["stdout"]
+                assert e_res.structured_content["result"] == "42"
+                assert e_res.structured_content["execution_id"]
+
+                bad_res = await client.call_tool(
+                    "execute_colab_code",
+                    {
+                        "code": "print(1)",
+                        "runtime_name": "runtimes/rt-1",
+                        "session_name": "runtimes/rt-2/sessions/s-2",
+                    },
+                )
+                assert bad_res.structured_content["ok"] is False
+                assert bad_res.structured_content["error_code"] == "INVALID_INPUT"
+
+                d_res = await client.call_tool(
+                    "delete_colab_session", {"session_name": "runtimes/rt-1/sessions/s-1"}
+                )
+                assert d_res.structured_content["ok"] is True
+
+    def test_connection_cache_refreshes_near_expiry_and_on_404(self):
+        fake_session = Mock()
+        get_rt_calls = 0
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            nonlocal get_rt_calls
+            del url, headers, timeout
+            if json["method"] == "initialize":
+                return _FakeHttpResponse(
+                    200,
+                    '{"jsonrpc":"2.0","id":"1","result":{"protocolVersion":"2025-06-18"}}',
+                )
+            if json["method"] == "notifications/initialized":
+                return _FakeHttpResponse(202, "")
+            if json["method"] == "tools/call":
+                get_rt_calls += 1
+                tok = f"tok-{get_rt_calls}"
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": json["id"],
+                    "result": {
+                        "structuredContent": {
+                            "name": "runtimes/rt-7",
+                            "connectionInfo": {
+                                "url": "https://rt-7.colab.example",
+                                "token": tok,
+                                "expireTime": "2099-01-01T00:00:00Z",
+                            },
+                        },
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+                return _FakeHttpResponse(200, globals()["json"].dumps(payload))
+            raise AssertionError(json["method"])
+
+        http_reqs: list[str] = []
+
+        def fake_request(method, url, headers=None, json=None, params=None, stream=False, timeout=None):
+            del method, url, json, params, stream, timeout
+            tok = headers["X-Colab-Runtime-Proxy-Token"]
+            http_reqs.append(tok)
+            if tok == "tok-1":
+                return _FakeHttpResponse(404, "expired")
+            return _FakeHttpResponse(
+                200,
+                globals()["json"].dumps({"type": "directory", "content": []}),
+            )
+
+        fake_session.post = Mock(side_effect=fake_post)
+        fake_session.request = Mock(side_effect=fake_request)
+        fake_creds = SimpleNamespace(
+            valid=True, token="adc-secret", quota_project_id="proj-1", refresh=Mock()
+        )
+
+        with patch("colab_mcp.runtime.google.auth.default", return_value=(fake_creds, "proj-1")):
+            api = runtime.ColabApiClient(session=fake_session)
+            # Pre-seed near-expiry token -> should trigger get_runtime -> tok-1 -> HTTP 404 -> force_refresh -> tok-2
+            api._runtime_conn_cache["runtimes/rt-7"] = {
+                "url": "https://rt-7.colab.example",
+                "token": "stale-tok",
+                "expires_at": time.time() + 10,
+            }
+            entries = api.runtime_list_files("rt-7", "/content")
+
+        assert entries == []
+        assert get_rt_calls == 2
+        assert http_reqs == ["tok-1", "tok-2"]
+
+    def test_runtime_http_upload_download_and_list(self, monkeypatch):
+        monkeypatch.setattr(runtime, "HEADLESS_CHUNK_BYTES", 8)
+        fake_session = Mock()
+        stored: dict[str, bytes] = {}
+        put_chunks: list[dict] = []
+
+        def fake_request(method, url, headers=None, json=None, params=None, stream=False, timeout=None):
+            del params, timeout
+            assert headers["X-Colab-Runtime-Proxy-Token"] == "live-tok"
+            if method == "GET" and "/api/contents/content/sub/blob.bin" in url:
+                return _FakeHttpResponse(404, "not found")
+            if method == "GET" and "/api/contents/content/sub" in url:
+                return _FakeHttpResponse(
+                    200,
+                    globals()["json"].dumps(
+                        {
+                            "type": "directory",
+                            "content": [
+                                {"name": "blob.bin", "path": "content/sub/blob.bin", "type": "file", "size": 18}
+                            ],
+                        }
+                    ),
+                )
+            if method == "PUT" and url.endswith("/api/contents/content/sub"):
+                assert json == {"type": "directory"}
+                return _FakeHttpResponse(201, "{}")
+            if method == "PUT" and url.endswith("/api/contents/content/sub/blob.bin"):
+                put_chunks.append(json)
+                raw = __import__("base64").b64decode(json["content"])
+                stored["blob.bin"] = stored.get("blob.bin", b"") + raw
+                return _FakeHttpResponse(200, "{}")
+            if method == "GET" and url.endswith("/files/content/sub/blob.bin"):
+                data = stored["blob.bin"]
+                resp = _FakeHttpResponse(200, "")
+                resp.iter_content = lambda chunk_size=65536: iter([data[:10], data[10:]])
+                resp.close = Mock()
+                return resp
+            raise AssertionError(f"Unexpected {method} {url}")
+
+        fake_session.request = Mock(side_effect=fake_request)
+        api = runtime.ColabApiClient(session=fake_session)
+        api._runtime_conn_cache["runtimes/rt-8"] = {
+            "url": "https://rt-8.colab.example",
+            "token": "live-tok",
+            "expires_at": time.time() + 3600,
+        }
+
+        payload = b"0123456789ABCDEFGH"  # 18 bytes -> chunks 8, 8, 2 (chunk=1, 2, -1)
+        up = api.runtime_upload_bytes("rt-8", "/content/sub/blob.bin", payload, overwrite=False)
+        assert up["size"] == 18
+        assert [c["chunk"] for c in put_chunks] == [1, 2, -1]
+
+        down = api.runtime_download_bytes("rt-8", "/content/sub/blob.bin", max_bytes=100)
+        assert down == payload
+
+        with pytest.raises(runtime.ColabApiError, match="max_bytes"):
+            api.runtime_download_bytes("rt-8", "/content/sub/blob.bin", max_bytes=5)
+
+        listing = api.runtime_list_files("rt-8", "/content/sub")
+        assert listing[0]["path"] == "/content/sub/blob.bin"

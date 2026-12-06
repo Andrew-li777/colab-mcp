@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -36,6 +37,11 @@ from colab_mcp.panel import (
     _format_outputs,
     _join_lines,
     _parse_cells_payload,
+)
+from colab_mcp.runtime import (
+    HEADLESS_DEFAULT_MAX_BYTES,
+    ColabApiClient,
+    ColabApiError,
 )
 from colab_mcp.session import ColabSessionProxy
 
@@ -90,7 +96,30 @@ def validate_remote_path(remote_path: str) -> PurePosixPath:
     return path
 
 
-def _require_connected_proxy(session_mcp: ColabSessionProxy | None):
+def _require_connected_proxy(
+    session_mcp: ColabSessionProxy | None,
+    *,
+    registry: Any | None = None,
+    session_id: str | None = None,
+):
+    if registry is not None:
+        slot = registry.resolve_slot(session_id)
+        if (
+            slot is None
+            or slot.proxy_client is None
+            or not slot.proxy_client.is_connected()
+            or slot.proxy_client.proxy_mcp_client is None
+        ):
+            sid = slot.session_id if slot is not None else (session_id or "default")
+            raise RuntimeError(
+                f"Colab browser session '{sid}' is not connected (503 DISCONNECTED)."
+            )
+        return slot.proxy_client.proxy_mcp_client
+
+    if session_id and session_id.strip() and session_id.strip() != "default":
+        raise RuntimeError(
+            f"Browser session '{session_id}' is unavailable (registry disabled)."
+        )
     if (
         session_mcp is None
         or session_mcp.proxy_client is None
@@ -128,10 +157,16 @@ def _parse_marker_json(raw_output: str) -> dict[str, Any]:
 
 
 async def run_ephemeral_python(
-    session_mcp: ColabSessionProxy | None, code: str
+    session_mcp: ColabSessionProxy | None,
+    code: str,
+    *,
+    registry: Any | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Insert a temporary Python cell, execute it, parse JSON marker, and always delete it."""
-    proxy_client = _require_connected_proxy(session_mcp)
+    proxy_client = _require_connected_proxy(
+        session_mcp, registry=registry, session_id=session_id
+    )
     pre_res = await proxy_client.call_tool("get_cells", {"includeOutputs": False})
     total_count, _ = _parse_cells_payload(_extract_tool_text(pre_res))
     insert_index = total_count if total_count is not None else 0
@@ -184,38 +219,83 @@ def _result(payload: dict[str, Any], message: str) -> ToolResult:
     )
 
 
-def register_file_tools(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
-    """Register local <-> Colab file transfer and .ipynb sync tools."""
+def register_file_tools(
+    mcp: FastMCP,
+    session_mcp: ColabSessionProxy | None,
+    api_client: ColabApiClient | None = None,
+    registry: Any | None = None,
+) -> None:
+    """Register local <-> Colab file transfer, remote listing, and .ipynb sync tools."""
     if getattr(mcp, "_colab_files_registered", False):
         return
     setattr(mcp, "_colab_files_registered", True)
+
+    def _get_api_client() -> ColabApiClient:
+        return api_client if api_client is not None else ColabApiClient()
 
     @mcp.tool(
         name="upload_local_file",
         description=(
             "Upload a local file (inside COLAB_MCP_ALLOWED_DIRS) to Google Colab under "
-            "/content using chunked transfer and SHA-256 verification."
+            "/content with SHA-256 verification. Pass runtime_name for direct HTTP upload "
+            "(up to 100 MB, no browser required), or omit it to use the connected browser session."
         ),
     )
     async def upload_local_file(
         local_path: str,
         remote_path: str = "",
         overwrite: bool = False,
+        runtime_name: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
+        rt_clean = (runtime_name or "").strip()
         try:
             src = validate_local_path(local_path)
             if not src.is_file():
                 raise ValueError(f"Local file does not exist: {src}")
             target = validate_remote_path(remote_path or f"/content/{src.name}")
             raw_bytes = src.read_bytes()
-            if len(raw_bytes) > DEFAULT_MAX_BYTES:
+            max_limit = HEADLESS_DEFAULT_MAX_BYTES if rt_clean else DEFAULT_MAX_BYTES
+            if len(raw_bytes) > max_limit:
                 raise ValueError(
-                    f"File size {len(raw_bytes)} exceeds limit {DEFAULT_MAX_BYTES} bytes."
+                    f"File size {len(raw_bytes)} exceeds limit {max_limit} bytes."
                 )
-            _require_connected_proxy(session_mcp)
+            if not rt_clean:
+                _require_connected_proxy(
+                    session_mcp, registry=registry, session_id=session_id
+                )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
+
+        if rt_clean:
+            try:
+                res = await asyncio.to_thread(
+                    _get_api_client().runtime_upload_bytes,
+                    rt_clean,
+                    str(target),
+                    raw_bytes,
+                    overwrite=overwrite,
+                )
+                payload = {
+                    "ok": True,
+                    "mode": "headless",
+                    "runtime_name": rt_clean,
+                    "local_path": str(src),
+                    "remote_path": str(target),
+                    "size": res["size"],
+                    "sha256": res["sha256"],
+                }
+                return _result(
+                    payload,
+                    f"Uploaded (headless HTTP) {src} -> {target} ({payload['size']} bytes, sha256={payload['sha256'][:12]}...)",
+                )
+            except ColabApiError as exc:
+                err = exc.to_payload()
+                return _result(err, err["error"])
+            except Exception as exc:
+                err = {"ok": False, "error": str(exc)}
+                return _result(err, err["error"])
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
         tmp_remote = f"{target}.tmp.{uuid.uuid4().hex[:8]}"
@@ -237,7 +317,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            init_res = await run_ephemeral_python(session_mcp, init_code)
+            init_res = await run_ephemeral_python(
+                session_mcp, init_code, registry=registry, session_id=session_id
+            )
             if not init_res.get("ok"):
                 return _result(init_res, init_res.get("error", "Upload init failed."))
 
@@ -254,7 +336,9 @@ try:
 except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
-                chunk_res = await run_ephemeral_python(session_mcp, chunk_code)
+                chunk_res = await run_ephemeral_python(
+                    session_mcp, chunk_code, registry=registry, session_id=session_id
+                )
                 if not chunk_res.get("ok"):
                     raise RuntimeError(chunk_res.get("error", "Chunk upload failed."))
                 offset += len(chunk)
@@ -281,12 +365,15 @@ try:
 except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
-            fin_res = await run_ephemeral_python(session_mcp, finalize_code)
+            fin_res = await run_ephemeral_python(
+                session_mcp, finalize_code, registry=registry, session_id=session_id
+            )
             if not fin_res.get("ok"):
                 return _result(fin_res, fin_res.get("error", "Finalize failed."))
 
             payload = {
                 "ok": True,
+                "mode": "browser",
                 "local_path": str(src),
                 "remote_path": str(target),
                 "size": fin_res["size"],
@@ -304,7 +391,9 @@ with __import__("contextlib").suppress(Exception):
 print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": True}}))
 """
             with contextlib.suppress(Exception):
-                await run_ephemeral_python(session_mcp, cleanup_code)
+                await run_ephemeral_python(
+                    session_mcp, cleanup_code, registry=registry, session_id=session_id
+                )
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
 
@@ -312,33 +401,72 @@ print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": True}}))
         name="download_colab_file",
         description=(
             "Download a file from Colab (/content/...) to a local path (inside "
-            "COLAB_MCP_ALLOWED_DIRS) with SHA-256 verification."
+            "COLAB_MCP_ALLOWED_DIRS) with SHA-256 verification. Pass runtime_name for direct "
+            "HTTP download (up to 100 MB, no browser required), or omit for browser session."
         ),
     )
     async def download_colab_file(
         remote_path: str,
         local_path: str,
         overwrite: bool = False,
-        max_bytes: int = DEFAULT_MAX_BYTES,
+        max_bytes: int | None = None,
+        runtime_name: str | None = None,
+        session_id: str | None = None,
     ) -> ToolResult:
+        rt_clean = (runtime_name or "").strip()
+        max_allowed = HEADLESS_DEFAULT_MAX_BYTES if rt_clean else DEFAULT_MAX_BYTES
+        effective_max = max_allowed if max_bytes is None else max_bytes
         try:
             src_remote = validate_remote_path(remote_path)
             dest = validate_local_path(local_path)
             if dest.exists() and not overwrite:
                 raise ValueError(f"Local file already exists: {dest}")
-            if max_bytes <= 0 or max_bytes > DEFAULT_MAX_BYTES:
+            if effective_max <= 0 or effective_max > max_allowed:
                 raise ValueError(
-                    f"max_bytes must be between 1 and {DEFAULT_MAX_BYTES}."
+                    f"max_bytes must be between 1 and {max_allowed}."
                 )
-            _require_connected_proxy(session_mcp)
+            if not rt_clean:
+                _require_connected_proxy(
+                    session_mcp, registry=registry, session_id=session_id
+                )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
 
+        if rt_clean:
+            try:
+                raw_bytes = await asyncio.to_thread(
+                    _get_api_client().runtime_download_bytes,
+                    rt_clean,
+                    str(src_remote),
+                    max_bytes=int(effective_max),
+                )
+                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+                _write_bytes_atomically(dest, raw_bytes)
+                payload = {
+                    "ok": True,
+                    "mode": "headless",
+                    "runtime_name": rt_clean,
+                    "remote_path": str(src_remote),
+                    "local_path": str(dest),
+                    "size": len(raw_bytes),
+                    "sha256": actual_sha,
+                }
+                return _result(
+                    payload,
+                    f"Downloaded (headless HTTP) {src_remote} -> {dest} ({payload['size']} bytes, sha256={actual_sha[:12]}...)",
+                )
+            except ColabApiError as exc:
+                err = exc.to_payload()
+                return _result(err, err["error"])
+            except Exception as exc:
+                err = {"ok": False, "error": str(exc)}
+                return _result(err, err["error"])
+
         stat_code = f"""
 import hashlib, json, os
 target = {json.dumps(str(src_remote))}
-max_bytes = {int(max_bytes)}
+max_bytes = {int(effective_max)}
 try:
     if not os.path.isfile(target):
         print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": f"Remote file not found: {{target}}"}}))
@@ -356,7 +484,9 @@ except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
         try:
-            stat_res = await run_ephemeral_python(session_mcp, stat_code)
+            stat_res = await run_ephemeral_python(
+                session_mcp, stat_code, registry=registry, session_id=session_id
+            )
             if not stat_res.get("ok"):
                 return _result(stat_res, stat_res.get("error", "Stat failed."))
 
@@ -375,7 +505,9 @@ try:
 except Exception as exc:
     print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
 """
-                chunk_res = await run_ephemeral_python(session_mcp, read_code)
+                chunk_res = await run_ephemeral_python(
+                    session_mcp, read_code, registry=registry, session_id=session_id
+                )
                 if not chunk_res.get("ok"):
                     return _result(
                         chunk_res, chunk_res.get("error", "Chunk download failed.")
@@ -397,6 +529,7 @@ except Exception as exc:
             _write_bytes_atomically(dest, bytes(buf))
             payload = {
                 "ok": True,
+                "mode": "browser",
                 "remote_path": str(src_remote),
                 "local_path": str(dest),
                 "size": len(buf),
@@ -411,19 +544,112 @@ except Exception as exc:
             return _result(err, err["error"])
 
     @mcp.tool(
+        name="list_colab_files",
+        description=(
+            "List files and subdirectories under /content in Google Colab. Pass runtime_name "
+            "for direct headless HTTP listing (no browser required), or omit for the browser session."
+        ),
+    )
+    async def list_colab_files(
+        remote_dir: str = "/content",
+        runtime_name: str | None = None,
+        session_id: str | None = None,
+    ) -> ToolResult:
+        rt_clean = (runtime_name or "").strip()
+        try:
+            target_dir = validate_remote_path(remote_dir or "/content")
+        except Exception as exc:
+            err = {"ok": False, "error": str(exc)}
+            return _result(err, err["error"])
+
+        if rt_clean:
+            try:
+                entries = await asyncio.to_thread(
+                    _get_api_client().runtime_list_files, rt_clean, str(target_dir)
+                )
+                payload = {
+                    "ok": True,
+                    "mode": "headless",
+                    "runtime_name": rt_clean,
+                    "remote_dir": str(target_dir),
+                    "files": entries,
+                }
+                summary = (
+                    f"{target_dir}: " + ", ".join(e["name"] for e in entries[:30])
+                    if entries
+                    else f"{target_dir} is empty."
+                )
+                return _result(payload, summary)
+            except ColabApiError as exc:
+                err = exc.to_payload()
+                return _result(err, err["error"])
+            except Exception as exc:
+                err = {"ok": False, "error": str(exc)}
+                return _result(err, err["error"])
+
+        ls_code = f"""
+import json, os
+target = {json.dumps(str(target_dir))}
+try:
+    if not os.path.isdir(target):
+        print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": f"Remote directory not found: {{target}}"}}))
+    else:
+        items = []
+        with os.scandir(target) as it:
+            for ent in it:
+                is_dir = ent.is_dir(follow_symlinks=False)
+                size = None if is_dir else ent.stat(follow_symlinks=False).st_size
+                items.append({{
+                    "name": ent.name,
+                    "path": os.path.join(target, ent.name).replace("\\\\", "/"),
+                    "type": "directory" if is_dir else "file",
+                    "size": size,
+                }})
+        items.sort(key=lambda x: (0 if x["type"] == "directory" else 1, x["name"]))
+        print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": True, "files": items}}))
+except Exception as exc:
+    print({json.dumps(MARKER_PREFIX)} + json.dumps({{"ok": False, "error": str(exc)}}))
+"""
+        try:
+            res = await run_ephemeral_python(
+                session_mcp, ls_code, registry=registry, session_id=session_id
+            )
+            if not res.get("ok"):
+                return _result(res, res.get("error", "Failed to list files."))
+            entries = res.get("files", [])
+            payload = {
+                "ok": True,
+                "mode": "browser",
+                "remote_dir": str(target_dir),
+                "files": entries,
+            }
+            summary = (
+                f"{target_dir}: " + ", ".join(e["name"] for e in entries[:30])
+                if entries
+                else f"{target_dir} is empty."
+            )
+            return _result(payload, summary)
+        except Exception as exc:
+            err = {"ok": False, "error": str(exc)}
+            return _result(err, err["error"])
+
+    @mcp.tool(
         name="sync_notebook_to_local",
         description=(
-            "Export the currently connected Colab notebook as an .ipynb file to a local "
-            "path inside COLAB_MCP_ALLOWED_DIRS."
+            "Export the currently connected (or specified session_id) Colab notebook as "
+            "an .ipynb file to a local path inside COLAB_MCP_ALLOWED_DIRS."
         ),
     )
     async def sync_notebook_to_local(
         local_path: str,
         include_outputs: bool = True,
+        session_id: str | None = None,
     ) -> ToolResult:
         try:
             dest = validate_local_path(local_path, require_ipynb=True)
-            proxy_client = _require_connected_proxy(session_mcp)
+            proxy_client = _require_connected_proxy(
+                session_mcp, registry=registry, session_id=session_id
+            )
             cells_res = await proxy_client.call_tool(
                 "get_cells", {"includeOutputs": bool(include_outputs)}
             )
@@ -489,12 +715,13 @@ except Exception as exc:
         name="load_local_notebook",
         description=(
             "Load cells from a local .ipynb file (inside COLAB_MCP_ALLOWED_DIRS) into "
-            "the connected Google Colab notebook."
+            "the connected (or specified session_id) Google Colab notebook."
         ),
     )
     async def load_local_notebook(
         local_path: str,
         replace_existing: bool = False,
+        session_id: str | None = None,
     ) -> ToolResult:
         try:
             src = validate_local_path(local_path, require_ipynb=True)
@@ -504,7 +731,9 @@ except Exception as exc:
             raw_cells = doc.get("cells") if isinstance(doc, dict) else None
             if not isinstance(raw_cells, list):
                 raise ValueError("Invalid .ipynb format: missing 'cells' list.")
-            proxy_client = _require_connected_proxy(session_mcp)
+            proxy_client = _require_connected_proxy(
+                session_mcp, registry=registry, session_id=session_id
+            )
         except Exception as exc:
             err = {"ok": False, "error": str(exc)}
             return _result(err, err["error"])
