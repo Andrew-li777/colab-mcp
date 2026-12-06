@@ -219,3 +219,67 @@ async def test_token_in_url():
 
         assert not server.connection_live.is_set()
         assert not server.connection_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_ipv4_single_port_pna_and_reconnect():
+    import urllib.error
+    import urllib.request
+
+    async with ColabWebSocketServer() as server:
+        assert server.host == "127.0.0.1"
+        assert server.port > 0
+
+        # 1. Chrome PNA CORS preflight (OPTIONS)
+        def _send_preflight(origin_hdr: str):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/",
+                method="OPTIONS",
+                headers={"Origin": origin_hdr},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers.items())
+
+        status, resp_headers = await asyncio.to_thread(
+            _send_preflight, "https://colab.research.google.com"
+        )
+        assert status == 204
+        assert resp_headers.get("Access-Control-Allow-Private-Network") == "true"
+        assert (
+            resp_headers.get("Access-Control-Allow-Origin")
+            == "https://colab.research.google.com"
+        )
+
+        # Forbidden preflight origin rejected
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            await asyncio.to_thread(_send_preflight, "https://evil.example.com")
+
+        # 2. First connection connects and receives PNA handshake header
+        client1 = await websockets.connect(
+            f"ws://127.0.0.1:{server.port}",
+            origin="https://colab.research.google.com",
+            subprotocols=["mcp"],
+            additional_headers={"Authorization": f"Bearer {server.token}"},
+        )
+        assert (
+            client1.response.headers.get("Access-Control-Allow-Private-Network")
+            == "true"
+        )
+        await client1.close()
+        await client1.wait_closed()
+        await asyncio.sleep(0.2)
+
+        # 3. Reset streams and verify a second tab can reconnect cleanly
+        server.reset_streams()
+        client2 = await websockets.connect(
+            f"ws://127.0.0.1:{server.port}",
+            origin="https://colab.google.com",
+            subprotocols=["mcp"],
+            additional_headers={"Authorization": f"Bearer {server.token}"},
+        )
+        assert server.connection_live.is_set()
+        msg = JSONRPCResponse(jsonrpc="2.0", id="r2", result={"ok": True})
+        await client2.send(msg.model_dump_json())
+        received = await asyncio.wait_for(server.read_stream.receive(), timeout=2)
+        assert received.message == JSONRPCMessage(msg)
+        await client2.close()

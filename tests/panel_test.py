@@ -181,6 +181,21 @@ class TestRegisterPanel:
             assert res.structured_content["status_code"] == 503
             assert res.structured_content["connected"] is False
 
+            status_res = await client.call_tool("get_colab_status", {})
+            assert status_res.structured_content["status_code"] == 503
+            assert "super-secret-token" not in json.dumps(status_res.structured_content)
+
+            prep_res = await client.call_tool(
+                "prepare_colab_browser_connection",
+                {"notebook_url": "https://colab.research.google.com/drive/abc123"},
+            )
+            assert prep_res.structured_content["ok"] is True
+            assert prep_res.structured_content["manual_token"] == "super-secret-token&54321"
+            assert (
+                prep_res.structured_content["notebook_url"]
+                == "https://colab.research.google.com/drive/abc123"
+            )
+
             run_res = await client.call_tool(
                 "colab_panel_run_cell", {"cell_id": "cell-1"}
             )

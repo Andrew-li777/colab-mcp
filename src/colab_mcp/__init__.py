@@ -16,13 +16,16 @@ import argparse
 import asyncio
 import datetime
 import logging
-import tempfile
 import sys
+import tempfile
 
 from fastmcp import FastMCP
 from fastmcp.utilities import logging as fastmcp_logger
 
+from colab_mcp.files import register_file_tools
+from colab_mcp.jobs import register_job_tools
 from colab_mcp.panel import register_panel
+from colab_mcp.runtime import register_runtime_tools
 from colab_mcp.session import ColabSessionProxy
 
 
@@ -37,7 +40,7 @@ def init_logger(logdir):
         format="%(asctime)s %(levelname)s:%(message)s",
         datefmt="%m/%d/%Y %I:%M:%S %p",
         filename=log_filename,
-        level=logging.INFO,  # Set the minimum logging level to capture
+        level=logging.INFO,
     )
     fastmcp_logger.get_logger("colab-mcp").info("logging to %s" % log_filename)
 
@@ -78,6 +81,9 @@ async def main_async():
             mcp.add_middleware(middleware)
 
     register_panel(mcp, session_mcp)
+    register_file_tools(mcp, session_mcp)
+    register_job_tools(mcp, session_mcp)
+    register_runtime_tools(mcp)
 
     try:
         await mcp.run_async()

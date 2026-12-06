@@ -21,6 +21,7 @@ from fastmcp import FastMCP
 from fastmcp.tools.tool import ToolResult
 from mcp.types import TextContent
 
+from colab_mcp.connection import build_connection_info
 from colab_mcp.session import ColabSessionProxy
 
 PANEL_RESOURCE_URI = "ui://colab/panel.html"
@@ -86,7 +87,7 @@ def _format_outputs(outputs: Any) -> str:
     if not outputs:
         return ""
     if isinstance(outputs, str):
-        return _truncate(outputs, MAX_OUTPUT_CHARS)
+        return _truncate(outputs.rstrip(), MAX_OUTPUT_CHARS)
     if not isinstance(outputs, list):
         return _truncate(json.dumps(outputs, ensure_ascii=False), MAX_OUTPUT_CHARS)
 
@@ -216,7 +217,7 @@ async def build_status_snapshot(
             "status_code": 500,
             "status": "PROXY_DISABLED",
             "connected": False,
-            "ws_host": "localhost",
+            "ws_host": "127.0.0.1",
             "ws_port": None,
             "cell_count": None,
             "unlocked_tools": [],
@@ -272,7 +273,7 @@ async def build_status_snapshot(
 def _format_status_summary(snapshot: dict[str, Any]) -> str:
     tools = ", ".join(snapshot.get("unlocked_tools") or []) or "none"
     ws_endpoint = (
-        f"ws://{snapshot.get('ws_host', 'localhost')}:{snapshot['ws_port']}"
+        f"ws://{snapshot.get('ws_host', '127.0.0.1')}:{snapshot['ws_port']}"
         if snapshot.get("ws_port") is not None
         else "unavailable"
     )
@@ -289,7 +290,7 @@ def _format_status_summary(snapshot: dict[str, Any]) -> str:
 
 
 def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
-    """Register status reporting, MCP App tools, and UI resource on the MCP server."""
+    """Register status reporting, manual attach, MCP App tools, and UI resource."""
     if getattr(mcp, "_colab_panel_registered", False):
         return
     setattr(mcp, "_colab_panel_registered", True)
@@ -322,12 +323,71 @@ def register_panel(mcp: FastMCP, session_mcp: ColabSessionProxy | None) -> None:
         )
 
     @mcp.tool(
+        name="prepare_colab_browser_connection",
+        description=(
+            "Prepare manual connection coordinates (TOKEN&PORT and direct URL) without "
+            "opening a browser tab or waiting. Use to attach an already-open Colab tab."
+        ),
+    )
+    async def prepare_colab_browser_connection(
+        notebook_url: str | None = None,
+    ) -> ToolResult:
+        if (
+            session_mcp is None
+            or session_mcp.wss is None
+            or session_mcp.proxy_client is None
+        ):
+            payload = {
+                "ok": False,
+                "error": "Runtime proxy is disabled (500 PROXY_DISABLED).",
+            }
+            return ToolResult(
+                content=[TextContent(type="text", text=payload["error"])],
+                structured_content=payload,
+            )
+
+        if hasattr(session_mcp.proxy_client, "ensure_ready_for_reconnect"):
+            await session_mcp.proxy_client.ensure_ready_for_reconnect()
+
+        try:
+            info = build_connection_info(
+                token=session_mcp.wss.token,
+                port=session_mcp.wss.port,
+                notebook_url=notebook_url,
+            )
+        except Exception as exc:
+            payload = {"ok": False, "error": str(exc)}
+            return ToolResult(
+                content=[TextContent(type="text", text=payload["error"])],
+                structured_content=payload,
+            )
+
+        connected = bool(session_mcp.proxy_client.is_connected())
+        payload = {
+            "ok": True,
+            "connected": connected,
+            "ws_port": info.port,
+            "manual_token": info.manual_token,
+            "connect_url": info.url,
+            "notebook_url": info.notebook_url,
+        }
+        summary = (
+            f"Manual Colab Proxy Token: {info.manual_token}\n"
+            f"Target Notebook: {info.notebook_url}\n"
+            f"WebSocket Port: {info.port}"
+        )
+        return ToolResult(
+            content=[TextContent(type="text", text=summary)],
+            structured_content=payload,
+        )
+
+    @mcp.tool(
         name="open_colab_panel",
         title="Colab 控制台",
         description=(
             "Open the interactive Google Colab control panel in Antigravity's side pane "
-            "or sidebar to inspect connection status, connect to Colab, run cells, and "
-            "check GPU availability."
+            "or sidebar to inspect connection status, connect to Colab, run cells, "
+            "manage cloud GPU runtimes, monitor background jobs, and check GPU status."
         ),
         meta=PANEL_TOOL_META,
     )

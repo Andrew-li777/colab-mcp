@@ -16,7 +16,11 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 from contextlib import AsyncExitStack
-from fastmcp import FastMCP, Client
+import inspect
+import logging
+import webbrowser
+
+from fastmcp import Client, FastMCP
 from fastmcp.client.transports import ClientTransport
 from fastmcp.dependencies import CurrentContext
 from fastmcp.server.context import Context
@@ -26,9 +30,9 @@ from fastmcp.server.proxy import FastMCPProxy
 from fastmcp.tools.tool import Tool, ToolResult
 from mcp.client.session import ClientSession
 from mcp.types import TextContent
-import webbrowser
 
-from colab_mcp.websocket_server import ColabWebSocketServer, COLAB, SCRATCH_PATH
+from colab_mcp.connection import build_connection_info
+from colab_mcp.websocket_server import ColabWebSocketServer
 
 UI_CONNECTION_TIMEOUT = 60.0  # secs
 
@@ -60,13 +64,13 @@ class ColabProxyClient:
         self.proxy_mcp_client: Client | None = None
         self._exit_stack = AsyncExitStack()
         self._start_task = None
+        self._reconnect_lock = asyncio.Lock()
 
     def is_connected(self):
         return self.wss.connection_live.is_set() and self.proxy_mcp_client is not None
 
     async def await_proxy_connection(self):
         with contextlib.suppress(asyncio.TimeoutError):
-            # wait for the connection to be live and for the proxy client to fully initialize
             connection_tasks = asyncio.gather(
                 self.wss.connection_live.wait(), self._start_task
             )
@@ -78,7 +82,6 @@ class ColabProxyClient:
     def client_factory(self):
         if self.is_connected():
             return self.proxy_mcp_client
-        # return a client mapped to a stubbed mcp server if there is no session proxy
         return self.stubbed_mcp_client
 
     async def _start_proxy_client(self):
@@ -86,6 +89,26 @@ class ColabProxyClient:
         self.proxy_mcp_client = await self._exit_stack.enter_async_context(
             Client(ColabTransport(self.wss))
         )
+
+    async def ensure_ready_for_reconnect(self) -> None:
+        """Reset stale proxy client and streams if a prior browser tab disconnected."""
+        if self.wss.connection_live.is_set():
+            return
+        async with self._reconnect_lock:
+            if self.wss.connection_live.is_set():
+                return
+            needs_reset = self.proxy_mcp_client is not None or (
+                self._start_task is not None and self._start_task.done()
+            )
+            if not needs_reset:
+                return
+            self.proxy_mcp_client = None
+            with contextlib.suppress(Exception):
+                await self._exit_stack.aclose()
+            self._exit_stack = AsyncExitStack()
+            if hasattr(self.wss, "reset_streams"):
+                self.wss.reset_streams()
+            self._start_task = asyncio.create_task(self._start_proxy_client())
 
     async def __aenter__(self):
         self._start_task = asyncio.create_task(self._start_proxy_client())
@@ -102,11 +125,20 @@ class ColabProxyMiddleware(Middleware):
         self.proxy_client = proxy_client
         self.last_message_connected = self.proxy_client.is_connected()
 
+    async def _maybe_rearm(self) -> None:
+        rearm = getattr(self.proxy_client, "ensure_ready_for_reconnect", None)
+        if callable(rearm):
+            res = rearm()
+            if inspect.isawaitable(res):
+                await res
+
     async def on_message(self, context: MiddlewareContext, call_next):
         """
         Check for a change to Colab session connectivity on any communication with this MCP server and
         notify the client when the connectivity status has changed.
         """
+        await self._maybe_rearm()
+
         context.fastmcp_context.set_state(
             FE_CONNECTED_KEY, self.proxy_client.is_connected()
         )
@@ -127,9 +159,13 @@ class ColabProxyMiddleware(Middleware):
         result = await call_next(context)
         if context.message.name != INJECTED_TOOL_NAME:
             return result
-        if self.proxy_client.is_connected():
+        args = getattr(context.message, "arguments", None)
+        force_reopen = (
+            bool(args.get("force_reopen", False)) if isinstance(args, dict) else False
+        )
+        if self.proxy_client.is_connected() and not force_reopen:
             return result
-        # if the tool call was for open_colab_browser_connection and there is no existing connection, try to await full connection
+        await self._maybe_rearm()
         await context.fastmcp_context.report_progress(
             progress=1, total=3, message="The user is not connected to the Colab UI"
         )
@@ -147,34 +183,40 @@ class ColabProxyMiddleware(Middleware):
                 content=[TextContent(type="text", text="true")],
                 structured_content={"result": True},
             )
-        else:
-            await context.fastmcp_context.report_progress(
-                progress=3,
-                total=3,
-                message="Timeout while waiting for the user to connect.",
-            )
-            return ToolResult(
-                content=[TextContent(type="text", text="false")],
-                structured_content={"result": False},
-            )
+        await context.fastmcp_context.report_progress(
+            progress=3,
+            total=3,
+            message="Timeout while waiting for the user to connect.",
+        )
+        return ToolResult(
+            content=[TextContent(type="text", text="false")],
+            structured_content={"result": False},
+        )
 
 
-async def check_session_proxy_tool_fn(ctx: Context = CurrentContext()) -> bool:
+async def check_session_proxy_tool_fn(
+    ctx: Context = CurrentContext(),
+    notebook_url: str | None = None,
+    force_reopen: bool = False,
+) -> bool:
     fe_connected = ctx.get_state(FE_CONNECTED_KEY)
     token = ctx.get_state(PROXY_TOKEN_KEY)
     port = ctx.get_state(PROXY_PORT_KEY)
-    if fe_connected:
+    if fe_connected and not force_reopen:
         return True
-    webbrowser.open_new(
-        f"{COLAB}{SCRATCH_PATH}#mcpProxyToken={token}&mcpProxyPort={port}"
-    )
+    info = build_connection_info(token=token, port=port, notebook_url=notebook_url)
+    webbrowser.open_new(info.url)
     return False
 
 
 check_session_proxy_tool = Tool.from_function(
     fn=check_session_proxy_tool_fn,
     name=INJECTED_TOOL_NAME,
-    description="Opens a connection to a Google Colab browser session and unlocks notebook editing tools. Returns a boolean representing whether the connection attempt succeeded",
+    description=(
+        "Opens a connection to a Google Colab browser session (optionally targeting a "
+        "saved Colab HTTPS notebook_url) and unlocks notebook editing tools. Returns "
+        "a boolean representing whether the connection attempt succeeded."
+    ),
 )
 
 
@@ -186,6 +228,16 @@ class ColabSessionProxy:
         # list order matters, see: https://gofastmcp.com/servers/middleware#multiple-middleware
         self.middleware: list[Middleware] = []
         self.wss: ColabWebSocketServer | None = None
+        self._watcher_task: asyncio.Task | None = None
+
+    async def _watch_disconnects(self) -> None:
+        """Automatically re-arm the proxy client whenever the browser disconnects."""
+        while True:
+            await self.wss.connection_live.wait()
+            while self.wss.connection_live.is_set():
+                await asyncio.sleep(0.25)
+            logging.info("Colab browser disconnected; re-arming proxy for reconnect")
+            await self.proxy_client.ensure_ready_for_reconnect()
 
     async def start_proxy_server(self):
         self.wss = await self._exit_stack.enter_async_context(ColabWebSocketServer())
@@ -201,6 +253,12 @@ class ColabSessionProxy:
         self.middleware.append(
             ToolInjectionMiddleware(tools=[check_session_proxy_tool])
         )
+        if isinstance(getattr(self.wss, "connection_live", None), asyncio.Event):
+            self._watcher_task = asyncio.create_task(self._watch_disconnects())
 
     async def cleanup(self):
+        if self._watcher_task:
+            self._watcher_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watcher_task
         await self._exit_stack.aclose()
