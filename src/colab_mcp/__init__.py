@@ -22,6 +22,7 @@ import sys
 from fastmcp import FastMCP
 from fastmcp.utilities import logging as fastmcp_logger
 
+from colab_mcp.panel import register_panel
 from colab_mcp.session import ColabSessionProxy
 
 
@@ -67,6 +68,7 @@ async def main_async():
     args = parse_args(sys.argv[1:])
     init_logger(args.log)
 
+    session_mcp: ColabSessionProxy | None = None
     if args.enable_proxy:
         logging.info("enabling session proxy tools")
         session_mcp = ColabSessionProxy()
@@ -75,11 +77,13 @@ async def main_async():
         for middleware in session_mcp.middleware:
             mcp.add_middleware(middleware)
 
+    register_panel(mcp, session_mcp)
+
     try:
         await mcp.run_async()
 
     finally:
-        if args.enable_proxy:
+        if session_mcp is not None:
             await session_mcp.cleanup()
 
 

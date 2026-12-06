@@ -182,21 +182,22 @@ class ColabSessionProxy:
     def __init__(self):
         self._exit_stack = AsyncExitStack()
         self.proxy_server: FastMCPProxy | None = None
+        self.proxy_client: ColabProxyClient | None = None
         # list order matters, see: https://gofastmcp.com/servers/middleware#multiple-middleware
         self.middleware: list[Middleware] = []
         self.wss: ColabWebSocketServer | None = None
 
     async def start_proxy_server(self):
         self.wss = await self._exit_stack.enter_async_context(ColabWebSocketServer())
-        proxy_client = await self._exit_stack.enter_async_context(
+        self.proxy_client = await self._exit_stack.enter_async_context(
             ColabProxyClient(self.wss)
         )
         self.proxy_server = FastMCPProxy(
-            client_factory=proxy_client.client_factory,
+            client_factory=self.proxy_client.client_factory,
             instructions="Connects to a user's Google Colab session in a browser and allows for interactions with their Google Colab notebook",
         )
         # ColabProxyMiddleware must be first because it sets the fe_connected state
-        self.middleware.append(ColabProxyMiddleware(proxy_client))
+        self.middleware.append(ColabProxyMiddleware(self.proxy_client))
         self.middleware.append(
             ToolInjectionMiddleware(tools=[check_session_proxy_tool])
         )

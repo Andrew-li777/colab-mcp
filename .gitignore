@@ -1,1 +1,5 @@
 __pycache__/
+.venv/
+ui/node_modules/
+.pytest_cache/
+.ruff_cache/
