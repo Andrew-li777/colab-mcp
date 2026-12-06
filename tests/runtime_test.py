@@ -348,3 +348,54 @@ class TestRuntimeClient:
             assert call_kwargs["creationflags"] == getattr(
                 subprocess, "CREATE_NO_WINDOW", 0
             )
+
+    @pytest.mark.asyncio
+    async def test_list_runtime_specs_sorts_by_hardware_tier(self):
+        unsorted_specs = [
+            {"eligible": True, "key": {"accelerator": "NONE", "shape": "SHAPE_STANDARD", "variant": "VARIANT_CPU"}},
+            {"eligible": True, "key": {"accelerator": "NONE", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_CPU"}},
+            {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "A100", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "G4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"key": {"accelerator": "H100", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "L4", "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "T4", "shape": "SHAPE_HIGHMEM", "variant": "VARIANT_GPU"}},
+            {"eligible": True, "key": {"accelerator": "V5E1", "shape": "SHAPE_STANDARD", "variant": "VARIANT_TPU"}},
+            {"eligible": True, "key": {"accelerator": "V6E1", "shape": "SHAPE_STANDARD", "variant": "VARIANT_TPU"}},
+        ]
+        fake_api = Mock(spec=runtime.ColabApiClient)
+        fake_api.call_tool = Mock(
+            return_value={
+                "ok": True,
+                "data": {"runtimeSpecs": unsorted_specs},
+                "text": json.dumps({"runtimeSpecs": unsorted_specs}),
+            }
+        )
+        m = FastMCP("RuntimeSpecsSortTest")
+        runtime.register_runtime_tools(m, api_client=fake_api)
+
+        async with Client(m) as client:
+            res = await client.call_tool("list_colab_runtime_specs", {})
+
+        specs = res.structured_content["data"]["runtimeSpecs"]
+        order = [
+            (s["key"]["accelerator"], s["key"]["shape"]) for s in specs
+        ]
+        assert order == [
+            ("H100", "SHAPE_STANDARD"),
+            ("G4", "SHAPE_STANDARD"),
+            ("A100", "SHAPE_HIGHMEM"),
+            ("A100", "SHAPE_STANDARD"),
+            ("L4", "SHAPE_STANDARD"),
+            ("T4", "SHAPE_HIGHMEM"),
+            ("T4", "SHAPE_STANDARD"),
+            ("V6E1", "SHAPE_STANDARD"),
+            ("V5E1", "SHAPE_STANDARD"),
+            ("NONE", "SHAPE_HIGHMEM"),
+            ("NONE", "SHAPE_STANDARD"),
+        ]
+        assert "eligible" not in specs[0]
+        assert specs[1]["eligible"] is True
+        text_specs = json.loads(res.content[0].text)["runtimeSpecs"]
+        assert [(s["key"]["accelerator"], s["key"]["shape"]) for s in text_specs] == order

@@ -81,11 +81,135 @@ interface CloudRuntime {
   };
 }
 
+interface HardwareMeta {
+  displayName: string;
+  shortName: string;
+  vramStd: string;
+  vramHighMem?: string;
+  vramShortStd: string;
+  vramShortHighMem?: string;
+  arch: string;
+  perf: string;
+  cuHint: string;
+  tier: number;
+}
+
+interface NormalizedSpecItem {
+  specKey: string;
+  variant: string;
+  accelerator: string;
+  shape: string;
+  eligible: boolean | null;
+}
+
+const DEFAULT_SPEC_KEY = 'VARIANT_GPU|T4|SHAPE_STANDARD';
+
+const HARDWARE_META: Record<string, HardwareMeta> = {
+  H100: {
+    displayName: 'H100',
+    shortName: 'H100',
+    vramStd: '80GB HBM3',
+    vramShortStd: '80GB',
+    arch: 'Hopper',
+    perf: '~989 TFLOPS BF16',
+    cuHint: '极高 (~15+ CU/h)',
+    tier: 10,
+  },
+  G4: {
+    displayName: 'G4 (RTX PRO 6000)',
+    shortName: 'G4',
+    vramStd: '96GB GDDR7',
+    vramShortStd: '96GB',
+    arch: 'Blackwell',
+    perf: '~500 TFLOPS BF16',
+    cuHint: '高 (~8.8 CU/h)',
+    tier: 20,
+  },
+  A100: {
+    displayName: 'A100',
+    shortName: 'A100',
+    vramStd: '40GB HBM2e',
+    vramHighMem: '80GB HBM2e',
+    vramShortStd: '40GB',
+    vramShortHighMem: '80GB',
+    arch: 'Ampere',
+    perf: '~312 TFLOPS BF16',
+    cuHint: '中高 (~5–9 CU/h)',
+    tier: 30,
+  },
+  L4: {
+    displayName: 'L4',
+    shortName: 'L4',
+    vramStd: '24GB GDDR6',
+    vramShortStd: '24GB',
+    arch: 'Ada Lovelace',
+    perf: '~121 TFLOPS BF16',
+    cuHint: '中 (~4–5 CU/h)',
+    tier: 40,
+  },
+  T4: {
+    displayName: 'T4',
+    shortName: 'T4',
+    vramStd: '16GB GDDR6',
+    vramShortStd: '16GB',
+    arch: 'Turing',
+    perf: '~65 TFLOPS FP16 (无原生BF16)',
+    cuHint: '低 (~1–2 CU/h)',
+    tier: 50,
+  },
+  V6E1: {
+    displayName: 'TPU v6e-1 (Trillium)',
+    shortName: 'v6e-1',
+    vramStd: '32GB HBM',
+    vramShortStd: '32GB',
+    arch: 'TPU v6e',
+    perf: '~918 TFLOPS BF16',
+    cuHint: '按需动态计费',
+    tier: 110,
+  },
+  V5E1: {
+    displayName: 'TPU v5e-1',
+    shortName: 'v5e-1',
+    vramStd: '16GB HBM',
+    vramShortStd: '16GB',
+    arch: 'TPU v5e',
+    perf: '~197 TFLOPS BF16',
+    cuHint: '按需动态计费',
+    tier: 120,
+  },
+  NONE: {
+    displayName: 'CPU',
+    shortName: 'CPU',
+    vramStd: '无显存 · 标准内存',
+    vramHighMem: '无显存 · 高内存',
+    vramShortStd: 'Std',
+    vramShortHighMem: 'High-RAM',
+    arch: 'x86_64',
+    perf: '通用计算',
+    cuHint: '极低',
+    tier: 200,
+  },
+};
+
+const DEFAULT_CLOUD_SPECS: NormalizedSpecItem[] = [
+  { specKey: 'VARIANT_GPU|H100|SHAPE_STANDARD', variant: 'VARIANT_GPU', accelerator: 'H100', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_GPU|G4|SHAPE_STANDARD', variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_GPU|A100|SHAPE_HIGHMEM', variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM', eligible: null },
+  { specKey: 'VARIANT_GPU|A100|SHAPE_STANDARD', variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_GPU|L4|SHAPE_STANDARD', variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_GPU|T4|SHAPE_HIGHMEM', variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_HIGHMEM', eligible: null },
+  { specKey: 'VARIANT_GPU|T4|SHAPE_STANDARD', variant: 'VARIANT_GPU', accelerator: 'T4', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_TPU|V6E1|SHAPE_STANDARD', variant: 'VARIANT_TPU', accelerator: 'V6E1', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_TPU|V5E1|SHAPE_STANDARD', variant: 'VARIANT_TPU', accelerator: 'V5E1', shape: 'SHAPE_STANDARD', eligible: null },
+  { specKey: 'VARIANT_CPU|NONE|SHAPE_HIGHMEM', variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_HIGHMEM', eligible: null },
+  { specKey: 'VARIANT_CPU|NONE|SHAPE_STANDARD', variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_STANDARD', eligible: null },
+];
+
 let currentState: StatusSnapshot | null = null;
 let gpuResult: { cell_id?: string; output: string } | null = null;
 let manualConnectInfo: { manual_token: string; notebook_url: string } | null = null;
 let notebookUrlInput = '';
-let selectedAccelerator = 'T4';
+let selectedSpecKey = DEFAULT_SPEC_KEY;
 let cloudRuntimes: CloudRuntime[] = [];
 let cloudSpecs: CloudRuntimeSpec[] = [];
 let cloudSubscriptionTier: string | null = null;
@@ -97,6 +221,99 @@ let busyAction: string | null = null;
 let lastUpdated = '';
 let canSendMessage = false;
 let hasReceivedInitialResult = false;
+
+function buildSpecKey(variant: string, accelerator: string, shape: string): string {
+  return `${variant}|${accelerator}|${shape}`;
+}
+
+function specVariantRank(variant: string): number {
+  if (variant === 'VARIANT_GPU') return 0;
+  if (variant === 'VARIANT_TPU') return 1;
+  if (variant === 'VARIANT_CPU') return 2;
+  return 8;
+}
+
+function getNormalizedSpecs(): NormalizedSpecItem[] {
+  if (cloudSpecs.length === 0) {
+    return DEFAULT_CLOUD_SPECS;
+  }
+  const items: NormalizedSpecItem[] = [];
+  for (const raw of cloudSpecs) {
+    const rs = raw.runtimeSpec ?? raw.key;
+    if (!rs) continue;
+    const accelerator = String(rs.accelerator || 'NONE').toUpperCase();
+    const variant = String(
+      rs.variant || (accelerator === 'NONE' ? 'VARIANT_CPU' : 'VARIANT_GPU'),
+    ).toUpperCase();
+    const shape = String(rs.shape || 'SHAPE_STANDARD').toUpperCase();
+    items.push({
+      specKey: buildSpecKey(variant, accelerator, shape),
+      variant,
+      accelerator,
+      shape,
+      eligible: raw.eligible === true,
+    });
+  }
+  items.sort((a, b) => {
+    const vr = specVariantRank(a.variant) - specVariantRank(b.variant);
+    if (vr !== 0) return vr;
+    const trA = HARDWARE_META[a.accelerator]?.tier ?? 90;
+    const trB = HARDWARE_META[b.accelerator]?.tier ?? 90;
+    if (trA !== trB) return trA - trB;
+    const srA = a.shape === 'SHAPE_HIGHMEM' ? 0 : 1;
+    const srB = b.shape === 'SHAPE_HIGHMEM' ? 0 : 1;
+    if (srA !== srB) return srA - srB;
+    return a.accelerator.localeCompare(b.accelerator);
+  });
+  return items;
+}
+
+function resolveActiveSpec(specs: NormalizedSpecItem[]): NormalizedSpecItem {
+  const exact = specs.find((s) => s.specKey === selectedSpecKey);
+  if (exact && exact.eligible !== false) {
+    return exact;
+  }
+  const fallback =
+    specs.find((s) => s.specKey === DEFAULT_SPEC_KEY && s.eligible !== false) ??
+    specs.find((s) => s.eligible === true) ??
+    exact ??
+    specs[0] ??
+    DEFAULT_CLOUD_SPECS[6];
+  selectedSpecKey = fallback.specKey;
+  return fallback;
+}
+
+function formatSpecOptionLabel(item: NormalizedSpecItem): string {
+  const meta = HARDWARE_META[item.accelerator];
+  const isHighMem = item.shape === 'SHAPE_HIGHMEM';
+  const name = meta ? meta.displayName : item.accelerator;
+  const shapePrefix = isHighMem && item.accelerator !== 'NONE' ? ' High-RAM' : '';
+  const vram = meta
+    ? isHighMem && meta.vramHighMem
+      ? meta.vramHighMem
+      : meta.vramStd
+    : item.shape === 'SHAPE_HIGHMEM'
+      ? 'High-RAM'
+      : 'Standard';
+  const suffix = item.eligible === false ? ' [当前订阅不可用]' : '';
+  return `${name}${shapePrefix} · ${vram}${suffix}`;
+}
+
+function formatSpecChipLabel(item: NormalizedSpecItem): string {
+  const meta = HARDWARE_META[item.accelerator];
+  const isHighMem = item.shape === 'SHAPE_HIGHMEM';
+  const shortName = meta ? meta.shortName : item.accelerator;
+  const shapeTag = isHighMem && item.accelerator !== 'NONE' ? ' High-RAM' : '';
+  const memShort = meta
+    ? isHighMem && meta.vramShortHighMem
+      ? meta.vramShortHighMem
+      : meta.vramShortStd
+    : isHighMem
+      ? 'High-RAM'
+      : 'Std';
+  const statusTag = item.eligible === false ? ' (无权限)' : '';
+  return `${shortName}${shapeTag} · ${memShort}${statusTag}`;
+}
 
 const root = document.getElementById('root')!;
 const app = new App({ name: 'Google Colab Panel', version: '1.1.0' }, {});
@@ -362,28 +579,58 @@ function render(): void {
   );
   cloudCard.appendChild(cloudHeader);
 
+  const orderedSpecs = getNormalizedSpecs();
+  const activeSpec = resolveActiveSpec(orderedSpecs);
+  const activeMeta = HARDWARE_META[activeSpec.accelerator];
+  const activeVram = activeMeta
+    ? activeSpec.shape === 'SHAPE_HIGHMEM' && activeMeta.vramHighMem
+      ? activeMeta.vramHighMem
+      : activeMeta.vramStd
+    : '-';
+  const activeShapeLabel = activeSpec.shape === 'SHAPE_HIGHMEM' ? 'High-RAM 高内存' : 'Standard 标准内存';
+
   const cloudControls = el('div', 'input-row');
-  const accSelect = el('select', 'select-input');
+  const accSelect = el('select', 'select-input select-full');
   accSelect.disabled = isBusy;
-  for (const [val, label] of [
-    ['T4', 'GPU: T4'],
-    ['L4', 'GPU: L4'],
-    ['G4', 'GPU: G4'],
-    ['A100', 'GPU: A100'],
-    ['V5E1', 'TPU: v5e-1'],
-    ['V6E1', 'TPU: v6e-1'],
-    ['NONE', 'CPU (NONE)'],
-  ]) {
-    const opt = el('option', undefined, label);
-    opt.value = val;
-    if (val === selectedAccelerator) opt.selected = true;
+
+  const variantGroups: Array<[string, string]> = [
+    ['VARIANT_GPU', 'NVIDIA GPU（按等级由高到低）'],
+    ['VARIANT_TPU', 'Google TPU（按等级由高到低）'],
+    ['VARIANT_CPU', 'CPU 通用运行时'],
+  ];
+  for (const [variantKey, groupLabel] of variantGroups) {
+    const groupSpecs = orderedSpecs.filter((s) => s.variant === variantKey);
+    if (groupSpecs.length === 0) continue;
+    const og = document.createElement('optgroup');
+    og.label = groupLabel;
+    for (const item of groupSpecs) {
+      const opt = el('option', undefined, formatSpecOptionLabel(item));
+      opt.value = item.specKey;
+      if (item.eligible === false) opt.disabled = true;
+      if (item.specKey === activeSpec.specKey) opt.selected = true;
+      og.appendChild(opt);
+    }
+    accSelect.appendChild(og);
+  }
+  const otherSpecs = orderedSpecs.filter(
+    (s) => !variantGroups.some(([vk]) => vk === s.variant),
+  );
+  for (const item of otherSpecs) {
+    const opt = el('option', undefined, formatSpecOptionLabel(item));
+    opt.value = item.specKey;
+    if (item.eligible === false) opt.disabled = true;
+    if (item.specKey === activeSpec.specKey) opt.selected = true;
     accSelect.appendChild(opt);
   }
+
   accSelect.addEventListener('change', () => {
-    selectedAccelerator = accSelect.value;
+    selectedSpecKey = accSelect.value;
+    render();
   });
   cloudControls.appendChild(accSelect);
+  cloudCard.appendChild(cloudControls);
 
+  const cloudActionsRow = el('div', 'actions-row');
   const listCloudBtn = el(
     'button',
     'btn',
@@ -394,7 +641,7 @@ function render(): void {
   listCloudBtn.addEventListener('click', () => {
     void handleListCloudRuntimes();
   });
-  cloudControls.appendChild(listCloudBtn);
+  cloudActionsRow.appendChild(listCloudBtn);
 
   const createCloudBtn = el(
     'button',
@@ -402,12 +649,37 @@ function render(): void {
     busyAction === 'cloud-create' ? '创建中...' : '创建 Runtime',
   );
   createCloudBtn.type = 'button';
-  createCloudBtn.disabled = isBusy;
+  createCloudBtn.disabled = isBusy || activeSpec.eligible === false;
   createCloudBtn.addEventListener('click', () => {
     void handleCreateCloudRuntime();
   });
-  cloudControls.appendChild(createCloudBtn);
-  cloudCard.appendChild(cloudControls);
+  cloudActionsRow.appendChild(createCloudBtn);
+  cloudCard.appendChild(cloudActionsRow);
+
+  const detailCard = el('div', 'spec-detail');
+  const detailGrid = el('div', 'spec-detail-grid');
+  const detailItems: Array<[string, string]> = [
+    ['显存 / HBM', activeVram],
+    ['架构与算力', activeMeta ? `${activeMeta.arch} · ${activeMeta.perf}` : activeSpec.variant],
+    ['内存形态', activeShapeLabel],
+    ['估算消耗', activeMeta ? activeMeta.cuHint : '视实际机型而定'],
+  ];
+  for (const [k, v] of detailItems) {
+    const cell = el('div', 'meta-item');
+    cell.appendChild(el('div', 'meta-label', k));
+    cell.appendChild(el('div', 'meta-value', v));
+    detailGrid.appendChild(cell);
+  }
+  detailCard.appendChild(detailGrid);
+
+  const availText =
+    activeSpec.eligible === true
+      ? `✅ 当前订阅（${cloudSubscriptionTier ?? '已授权'}）有权限申请；实际能否分配视 CU 余额与机房动态库存`
+      : activeSpec.eligible === false
+        ? '❌ 当前订阅暂未开放该机型（需升级更高档订阅）'
+        : 'ℹ️ 显存与 CU 为参考值；点击「查询云端 Runtime」可验证当前账号权限';
+  detailCard.appendChild(el('div', 'spec-detail-note', availText));
+  cloudCard.appendChild(detailCard);
 
   if (cloudAuthRemediation) {
     const authWarn = el('div', 'banner error');
@@ -431,18 +703,23 @@ function render(): void {
 
   if (cloudSpecs.length > 0) {
     const specsChips = el('div', 'tools-chips');
-    for (const s of cloudSpecs) {
-      const rs = s.runtimeSpec ?? s.key;
-      if (!rs) continue;
-      const base =
-        rs.accelerator && rs.accelerator !== 'NONE'
-          ? rs.accelerator
-          : rs.variant === 'VARIANT_CPU'
-            ? 'CPU'
-            : (rs.variant ?? '?');
-      const shapeSuffix = rs.shape === 'SHAPE_HIGHMEM' ? ' High-RAM' : '';
-      const text = `${base}${shapeSuffix} (${s.eligible ? '可用' : '不可用'})`;
-      specsChips.appendChild(el('span', 'tool-chip', text));
+    for (const item of orderedSpecs) {
+      const chipBtn = el('button', 'tool-chip tool-chip-btn', formatSpecChipLabel(item));
+      chipBtn.type = 'button';
+      if (item.eligible) {
+        chipBtn.classList.add('eligible');
+      } else {
+        chipBtn.classList.add('ineligible');
+        chipBtn.disabled = true;
+      }
+      if (item.specKey === activeSpec.specKey) {
+        chipBtn.classList.add('active');
+      }
+      chipBtn.addEventListener('click', () => {
+        selectedSpecKey = item.specKey;
+        render();
+      });
+      specsChips.appendChild(chipBtn);
     }
     cloudCard.appendChild(specsChips);
   }
@@ -804,15 +1081,22 @@ async function handleListCloudRuntimes(): Promise<void> {
 }
 
 async function handleCreateCloudRuntime(): Promise<void> {
+  const orderedSpecs = getNormalizedSpecs();
+  const target = resolveActiveSpec(orderedSpecs);
+  const label = formatSpecOptionLabel(target);
   busyAction = 'cloud-create';
-  bannerState = { kind: 'info', text: `正在向 Colab 申请 ${selectedAccelerator} Runtime...` };
+  bannerState = { kind: 'info', text: `正在向 Colab 申请 ${label} Runtime...` };
   cloudAuthRemediation = null;
   render();
   try {
     const res = await app.callServerTool(
       {
         name: 'create_colab_runtime',
-        arguments: { accelerator: selectedAccelerator },
+        arguments: {
+          accelerator: target.accelerator,
+          variant: target.variant,
+          shape: target.shape,
+        },
       },
       { timeout: 95000 },
     );
@@ -824,7 +1108,7 @@ async function handleCreateCloudRuntime(): Promise<void> {
         text: payload?.error || extractTextContent(res) || '创建 Runtime 失败',
       };
     } else {
-      bannerState = { kind: 'info', text: `已成功创建 ${selectedAccelerator} Runtime。` };
+      bannerState = { kind: 'info', text: `已成功创建 ${label} Runtime。` };
       const listRes = await app.callServerTool({
         name: 'list_colab_runtimes',
         arguments: {},

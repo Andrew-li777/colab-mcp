@@ -169,6 +169,35 @@ def _parse_mcp_response(text: str) -> dict[str, Any]:
     return parsed
 
 
+_VARIANT_RANK = {"VARIANT_GPU": 0, "VARIANT_TPU": 1, "VARIANT_CPU": 2}
+_ACCEL_RANK = {
+    "H100": 0,
+    "G4": 1,
+    "A100": 2,
+    "L4": 3,
+    "T4": 4,
+    "V6E1": 5,
+    "V5E1": 6,
+    "NONE": 99,
+}
+_SHAPE_RANK = {"SHAPE_HIGHMEM": 0, "SHAPE_STANDARD": 1}
+
+
+def _runtime_spec_sort_key(item: Any) -> tuple[int, int, int, str]:
+    if not isinstance(item, dict):
+        return (9, 999, 9, "")
+    key = item.get("key") or item.get("runtimeSpec") or {}
+    variant = str(key.get("variant") or "").upper()
+    acc = str(key.get("accelerator") or "").upper()
+    shape = str(key.get("shape") or "").upper()
+    return (
+        _VARIANT_RANK.get(variant, 8),
+        _ACCEL_RANK.get(acc, 50),
+        _SHAPE_RANK.get(shape, 5),
+        acc,
+    )
+
+
 def _normalize_runtime_spec(
     accelerator: str,
     variant: str,
@@ -454,13 +483,23 @@ def register_runtime_tools(
     @mcp.tool(
         name="list_colab_runtime_specs",
         description=(
-            "List available Colab runtime specs (CPU, T4, L4, A100, TPU) and whether "
-            "the current account is eligible for each."
+            "List available Colab runtime specs (H100, G4, A100, L4, T4, TPU, CPU) sorted "
+            "by hardware tier and whether the current account is eligible for each."
         ),
     )
     async def list_colab_runtime_specs() -> ToolResult:
         try:
             res = await asyncio.to_thread(client.call_tool, "list_runtime_specs", {})
+            data = res.get("data")
+            if isinstance(data, dict) and isinstance(data.get("runtimeSpecs"), list):
+                sorted_specs = sorted(
+                    data["runtimeSpecs"], key=_runtime_spec_sort_key
+                )
+                updated_data = dict(data)
+                updated_data["runtimeSpecs"] = sorted_specs
+                res = dict(res)
+                res["data"] = updated_data
+                res["text"] = json.dumps(updated_data, ensure_ascii=False)
             return _result(res, res["text"] or "Fetched runtime specs.")
         except ColabApiError as exc:
             return _result(exc.to_payload(), str(exc))
